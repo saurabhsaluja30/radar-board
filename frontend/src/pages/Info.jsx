@@ -66,7 +66,7 @@ export function FAQ() {
   );
 }
 
-const SUPPORT_EMAIL = "support@evolveminds.com";
+const SUPPORT_EMAIL = "hiring@evolveminds.in";
 
 export function Contact() {
   const [form, setForm] = useState({ name: "", email: "", message: "" });
