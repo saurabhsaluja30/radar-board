@@ -74,7 +74,7 @@ function DiscoverTop({ discovery, onSaveLocations }) {
     <Card className="mt-6 space-y-4 border-brand/30 bg-brand-mist" data-testid="explore-discover">
       <div>
         <p className="text-xl font-extrabold text-gray-900">Find My Jobs</p>
-        <p className="mt-1 text-sm text-gray-600">Jobs below are matched to your skills, experience and preferred locations. {DISCOVER_TAGLINE}</p>
+        <p className="mt-1 text-sm text-gray-600">Your profile is complete. Choose "Matched to my profile" below to see jobs matched to your skills, experience and preferred locations. {DISCOVER_TAGLINE}</p>
       </div>
       <DiscoveryChecklist discovery={discovery} compact />
       <FindJobs search={searchQ.data} onChange={() => searchQ.refetch()} onShow={() => navigate("/matches")} />

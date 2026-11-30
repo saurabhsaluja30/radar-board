@@ -1015,9 +1015,6 @@ async def list_jobs(
     if designation:
         rx = {"$regex": re.escape(designation), "$options": "i"}
         query.setdefault("$and", []).append({"$or": [{"title": rx}, {"designation": rx}]})
-    if max_experience is not None:
-        query.setdefault("$and", []).append({"$or": [{"experience_min": {"$lte": max_experience}},
-                                                     {"experience_min": None}, {"experience_min": {"$exists": False}}]})
     if q:
         rx = {"$regex": re.escape(q), "$options": "i"}
         query["$or"] = [{"title": rx}, {"company": rx}, {"required_skills": rx}, {"description": rx}]
@@ -1025,6 +1022,14 @@ async def list_jobs(
     cursor = db.jobs.find(query, {"_id": 0, "admin_notes": 0, "verification_score": 0}).sort(
         [(sort_field, -1), ("date_added", -1)]).limit(min(limit, 100))
     jobs = await cursor.to_list(100)
+    if max_experience is not None:
+        # Older jobs only have the text range ("3–7 years"): its first number is the minimum.
+        def _min_exp(j):
+            if isinstance(j.get("experience_min"), (int, float)):
+                return j["experience_min"]
+            m = re.search(r"\d+(?:\.\d+)?", str(j.get("experience_required") or ""))
+            return float(m.group()) if m else None
+        jobs = [j for j in jobs if (_min_exp(j) or 0) <= max_experience]
     is_member = False
     saved_ids: set = set()
     if user and user.get("role") == "candidate":

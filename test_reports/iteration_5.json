@@ -1,0 +1,34 @@
+{
+  "summary": "Tested the Explore 'all published jobs' change and the new 7-step 'How JobRadar Works' section, on both backend and frontend. Backend: 7/7 new pytest tests pass (tests/test_explore_all_jobs.py). GET /api/jobs returns all 3 live jobs (Singapore, London, Dubai) for visitors, new incomplete candidates and ready candidates, the same count as admin Published+Verified. my_locations=true narrows to the candidate's cities: 0 results for a Pune candidate and 0 for a candidate with no cities. designation and max_experience work. POST /me/job-search for an incomplete candidate returned 503, not 400 (see minor issue). A candidate was made ready through PUT /auth/profile + POST /resume/paste, and GET /me/job-search then showed ready=true. Frontend: a new candidate registered through the UI, then /explore showed Explore Jobs, jobs-grid, '3 curated jobs', ef-location/designation/experience, explore-view-all, explore-locked with the checklist and Complete My Profile (which goes to /profile). No explore-view-matched and no find-jobs control. The 'Only my preferred locations' chip gave 0 jobs and an empty state, and turning it off brought back 3. Location Dubai gave 1 job and designation Analyst gave 1. Clicking a job opens /job/{id} with Apply Now. Ready candidate: explore-discover card titled 'Find My Jobs' and the explore-view-matched chip both appear, and the matched feed loads. Home logged out: how-it-works heading, how-step-1..7 with exact titles and icons, and how-register-btn goes to /auth/register. Logged in: no register button. Mobile 390px has no horizontal overflow. Logged-out /explore shows explore-register and How It Works. Regression: /saved, /matches, /dashboard, job detail and the admin /admin/jobs API all work. No page errors and no POST /me/job-search fired from the UI.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/me/job-search", "issue": "The check that the search feature is switched on (personal_search_enabled / paid_runs_approved / Apify token) runs before the profile-readiness check. So with the flags off, an incomplete candidate gets 503 'Job search isn't available right now' instead of a 4xx 'complete your profile'. No search starts, so the gate holds. When the flags are on, the readiness check returns 400 as expected."},
+      {"endpoint": "GET /api/jobs?max_experience=", "issue": "The 3 seeded or admin-created jobs have no experience_min (only the text experience_required '3–7 years'). Jobs with no experience_min are always included, so the 'My experience (yrs)' filter has no effect on them: experience 0 still shows all 3 jobs. Consider filling experience_min/max when admin creates a job, or parsing experience_required."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Explore (ready candidate) – DiscoverTop card", "issues": ["Copy says 'Jobs below are matched to your skills, experience and preferred locations', but the default view below is 'All published jobs'. Suggest rewording, or linking to the 'Matched to my profile' view."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_explore_all_jobs.py", "/app/backend/tests/ui_setup_explore.py", "/app/test_reports/pytest/explore_results.xml"],
+  "action_items": [
+    "Optional: in POST /me/job-search, run discovery_status (readiness) before the flags/503 check, so incomplete candidates always get a clear 400.",
+    "Optional: fill experience_min/experience_max for jobs, or parse them from experience_required, so the max_experience filter works on seeded and admin jobs.",
+    "Optional: reword the DiscoverTop subtitle on Explore.",
+    "Stale tests: tests/test_discovery.py TestDiscovery feed tests fail because /smartmatch/feed now needs discovery.ready (resume + 100% profile) and the test candidate has no resume. tests/test_jobradar_api.py::TestAdmin fails on /admin/dev/candidates 404 because dev tools are off in this environment. Neither is caused by this change, but the tests should be updated."
+  ],
+  "critical_code_review_comments": [
+    "list_jobs: the q filter sets a top-level $or, and designation/max_experience/my_locations use $and. They combine correctly, with no clobbering.",
+    "Explore.jsx hasFilters ignores the extra filters (location/designation/experience/my_locations), so 'Save search' does not include them. Minor."
+  ],
+  "updated_files": ["/app/backend/tests/test_explore_all_jobs.py", "/app/backend/tests/ui_setup_explore.py"],
+  "success_rate": {"backend": "100% (7/7 new tests); regression 27/30, the 3 failures are stale tests or dev tools turned off in this environment", "frontend": "100%"},
+  "seed_data_creation": "Created test candidates test_exp_*@example.com, test_ui_*@example.com and test_uireg_*@example.com. All were deleted by user_id afterwards (verified 0 left). No seed data changed. Search flags not touched; no Apify runs.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run: cd /app/backend && REACT_APP_BACKEND_URL=<frontend .env> python -m pytest tests/test_explore_all_jobs.py -n 0. For UI, run 'python tests/ui_setup_explore.py' to create an incomplete and a ready candidate (it prints their tokens; put a token in localStorage key 'jobradar_token'). Run 'python tests/ui_setup_explore.py --cleanup' afterwards. A ready candidate can be made with PUT /auth/profile (designation, total_experience, primary_skills, preferred_titles, preferred_locations) plus POST /resume/paste; no resume confirm step is needed."
+}
