@@ -246,7 +246,7 @@ export default function Matches() {
             <ProfileCompletion compact />
           </div>
           {tab === "check" ? <JdCheck /> : list.length === 0 ? (
-            <EmptyState title="Nothing here yet" subtitle={tab === "found" ? "Use 'Find jobs for me' above and the jobs we find appear here." : tab === "shared" ? "When a new job strongly matches your profile, JobRadar alerts you here." : "Complete your profile to improve your matches."} data-testid="matches-empty" />
+            <EmptyState title="Nothing here yet" subtitle={tab === "found" ? "Use 'Find jobs for me' above and the jobs we find appear here." : tab === "shared" ? "When a new job strongly matches your profile, JobRadar alerts you here." : "New jobs that match your profile will appear here as they're added."} data-testid="matches-empty" />
           ) : (
             <div className="grid gap-4 lg:grid-cols-2" data-testid={`matches-list-${tab}`}>
               {list.map((j) => (

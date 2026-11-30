@@ -1,0 +1,18 @@
+{
+  "summary": "Verified the fix for 'Job search isn't available right now'. Backend: new tests/test_personal_search_gate.py passes 7/7. GET /api/me/job-search returns enabled=false when personal on + approval off, enabled=true only when personal on + paid_runs_approved + token, enabled=false when approval on + personal off, POST returns 503 when both are off (safe, no Apify call), admin gets 401/403 and unauthenticated gets 401. UI (admin token injected, no UI password login): turning on personal-enabled with apify-approve off and saving shows personal-blocked with the text 'Candidates can't search yet: turn on \"Approve paid Apify runs\" in the settings below and save.' In that state the candidate /matches page has no find-jobs card and no 'Found for you' tab. Turning on apify-approve and saving with apify-settings-save hides the warning, and the candidate sees the find-jobs card and the find-jobs-btn button. The button was NOT clicked. Settings were restored through the UI and checked via the API: personal_search_enabled=false, paid_runs_approved=false, candidate enabled=false. The backend log shows no Apify actor run started (only /users/me/limits calls). No console errors.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [{"screen": "/matches empty state", "issues": ["Empty state says 'Complete your profile to improve your matches.' while the Profile completion card shows 100%. The copy contradicts itself (minor, existed before this fix)."]}]
+  },
+  "test_report_links": ["/app/backend/tests/test_personal_search_gate.py", "/app/test_reports/pytest/personal_gate.xml"],
+  "action_items": ["Optional: when the profile is already 100% complete, change the /matches empty-state copy (minor)."],
+  "critical_code_review_comments": ["The gate condition is written twice: status_payload has it at ~line 190 and find_jobs at ~line 202. Pull it into one helper, e.g. search_available(s), so the two can't drift apart."],
+  "updated_files": ["/app/backend/tests/test_personal_search_gate.py"],
+  "success_rate": {"backend": "100%", "frontend": "100%"},
+  "seed_data_creation": "None. Apify settings were toggled and then restored to personal_search_enabled=false and paid_runs_approved=false. All other settings fields were left as they were.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Run with: cd /app/backend && python -m pytest tests/test_personal_search_gate.py -n 0. Admin credentials come from the ADMIN_EMAIL/ADMIN_PASSWORD env vars via envutil. The module fixture restores both flags to false. Never POST /api/me/job-search while both flags are on (it starts a paid Apify run)."
+}
