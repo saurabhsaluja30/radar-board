@@ -849,6 +849,8 @@ async def update_profile(req: ProfileReq, user=Depends(get_current_user)):
             updates[k] = list(dict.fromkeys(x.strip()[:80] for x in updates[k] if x and x.strip()))[:30]
     if "preferred_locations" in updates:
         updates["preferred_locations"] = _loc.canon_cities(updates["preferred_locations"])[:30]
+        # The old single-text field is merged into the city list, so keep it in step or a removed city comes back.
+        updates["preferred_location"] = ", ".join(updates["preferred_locations"])
     if "talent_db_consent" in updates and (user.get("talent_db_consent") is True) is not updates["talent_db_consent"]:
         await db.consent_records.insert_one({"consent_id": f"cs_{uuid.uuid4().hex[:12]}", "user_id": user["user_id"],
                                              "type": "talent_database", "granted": updates["talent_db_consent"],

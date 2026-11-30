@@ -27,6 +27,7 @@ import { AdminCareer, AdminDevPanel, AdminEmails, AdminLaunch } from "@/pages/ad
 import { AdminResumeStorage, AdminTalent } from "@/pages/admin/AdminTalent";
 import { AdminImportReview, AdminJobSources } from "@/pages/admin/AdminImports";
 import { useAuth } from "@/context/AuthContext";
+import { RegisterGate } from "@/components/Discovery";
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true, staleTime: 15000 } } });
 
@@ -46,6 +47,13 @@ function ScrollTop() {
 
 const authed = (el) => <RequireUser>{el}</RequireUser>;
 
+// Personalised pages: a logged-out visitor is asked to register (not just log in), as discovery needs an account.
+function RequireMember({ children }) {
+  const { user, loading } = useAuth();
+  if (loading) return null;
+  return user ? children : <RegisterGate />;
+}
+
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
@@ -59,7 +67,7 @@ export default function App() {
               <Route path="/job/:id" element={<JobDetail />} />
               <Route path="/saved" element={<Saved />} />
               <Route path="/tracker" element={authed(<Tracker />)} />
-              <Route path="/matches" element={authed(<Matches />)} />
+              <Route path="/matches" element={<RequireMember><Matches /></RequireMember>} />
               <Route path="/account" element={<Account />} />
               <Route path="/auth/login" element={<Login />} />
               <Route path="/auth/register" element={<Register />} />

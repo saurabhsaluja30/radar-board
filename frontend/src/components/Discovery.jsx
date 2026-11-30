@@ -28,6 +28,24 @@ export function RegisterPrompt({ open, onClose }) {
   );
 }
 
+// Full-page version for personalised pages (My Job Matches, Dashboard) opened by someone who isn't logged in.
+export function RegisterGate({ title = "Find Jobs That Match Your Profile!" }) {
+  const navigate = useNavigate();
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-16 text-center" data-testid="register-gate">
+      <h1 className="text-3xl font-extrabold">{title}</h1>
+      <p className="mt-4 text-gray-600">
+        To discover job opportunities relevant to your profile, please register on JobRadar first. Complete your profile and upload your resume to unlock personalised job recommendations.
+      </p>
+      <p className="mt-2 text-sm font-semibold text-brand">{DISCOVER_TAGLINE}</p>
+      <div className="mt-8 flex flex-wrap justify-center gap-3">
+        <Button title="Register Now" onClick={() => navigate("/auth/register")} data-testid="register-gate-btn" />
+        <Button variant="outline" title="Already registered? Login" onClick={() => navigate("/auth/login")} />
+      </div>
+    </div>
+  );
+}
+
 // The candidate's discovery state (profile essentials, CV, locations). Shares its cache with ProfileCompletion.
 export function useDiscovery() {
   const { user } = useAuth();

@@ -1188,6 +1188,16 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
             if m["match_score"] < MIN_RELEVANCE:
                 results.append({"match_id": mid, "result": "skipped", "reason": f"low relevance (score {m['match_score']} < {MIN_RELEVANCE})"})
                 continue
+            # Alerts follow the same candidate preferences as everything else they see.
+            if not discovery_status(c)["ready"]:
+                results.append({"match_id": mid, "result": "skipped",
+                                "reason": "candidate hasn't completed their profile, CV and locations yet"})
+                continue
+            if not in_candidate_locations(c, j):
+                cities = ", ".join(candidate_locations(c)["cities"]) or "none chosen"
+                results.append({"match_id": mid, "result": "skipped",
+                                "reason": f"job is outside the candidate's preferred locations ({cities})"})
+                continue
             any_sent = False
             for ch in channels:
                 if ch == "email" and pref != "enabled":

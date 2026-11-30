@@ -128,6 +128,9 @@ class TestDiscoveryFlow:
         uids = [u["user_id"] for u in cls.db.users.find({"email": {"$regex": "^test_disc_"}}, {"user_id": 1})]
         cls.db.user_sessions.delete_many({"user_id": {"$in": uids}})
         cls.db.match_queue.delete_many({"ref_id": {"$in": uids}})
+        cls.db.job_matches.delete_many({"candidate_id": {"$in": uids}})
+        cls.db.match_reviews.delete_many({"candidate_id": {"$in": uids}})
+        cls.db.job_notifications.delete_many({"candidate_id": {"$in": uids}})
         cls.db.users.delete_many({"user_id": {"$in": uids}})
         cls.db.jobs.delete_many({"company": {"$regex": "^TEST_DISC"}})
 
@@ -200,6 +203,28 @@ class TestDiscoveryFlow:
         # Skills from the CV are used in matching: a Tableau job appears once the CV mentions Tableau.
         self.db.users.update_one({"user_id": b_id}, {"$set": {"resume_profile": {"skills": ["Tableau"]}}})
         assert "job_testdisc_tableau" in self.feed_ids(b)[1]
+
+        # Alerts an admin sends by hand follow the same rules: not outside the chosen cities, not before discovery unlocks.
+        tok = requests.post(f"{api}/auth/admin/login", json={"email": os.environ.get("ADMIN_EMAIL", "admin@eevolvex.com"),
+                                                             "password": os.environ.get("ADMIN_PASSWORD", "")}).json().get("token")
+        if tok:
+            adm = {"Authorization": f"Bearer {tok}"}
+            now = datetime.now(timezone.utc).isoformat()
+            ids = {}
+            for name, cid, jid in [("mt_testdisc_1", b_id, "job_testdisc_mumbai"), ("mt_testdisc_2", b_id, "job_testdisc_gurgaon"),
+                                   ("mt_testdisc_3", a_id, "job_testdisc_gurgaon")]:
+                # Background matching may already have created the match: approve it either way.
+                self.db.job_matches.update_one({"candidate_id": cid, "job_id": jid},
+                                               {"$set": {"status": "approved", "match_score": 75, "updated_at": now},
+                                                "$setOnInsert": {"match_id": name, "created_at": now}}, upsert=True)
+                ids[name] = self.db.job_matches.find_one({"candidate_id": cid, "job_id": jid})["match_id"]
+            out = requests.post(f"{api}/admin/smartmatch/matches/share", headers=adm, json={
+                "match_ids": list(ids.values()), "channels": ["in_app"]}).json()["results"]
+            res = {name: next(x for x in out if x["match_id"] == mid) for name, mid in ids.items()}
+            assert res["mt_testdisc_1"]["result"] == "skipped" and "outside" in res["mt_testdisc_1"]["reason"]
+            assert res["mt_testdisc_2"]["result"] == "sent"
+            assert res["mt_testdisc_3"]["result"] == "skipped" and "profile" in res["mt_testdisc_3"]["reason"]
+            self.db.job_notifications.delete_many({"candidate_id": {"$in": [a_id, b_id]}})
 
         # Job pages and their employer apply links still work.
         j = requests.get(f"{api}/jobs/job_testdisc_gurgaon").json()["job"]

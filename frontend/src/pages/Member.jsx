@@ -13,7 +13,7 @@ import { Page } from "@/components/Layout";
 import { ALERT_NOTICE, ProfileCompletion, SmartProfileForm } from "@/components/SmartProfile";
 import { ResumeCard } from "@/components/ResumeCard";
 import { GoogleButton, OrLine } from "@/pages/Auth";
-import { DiscoveryChecklist, FindJobs, useDiscovery, useJobSearch } from "@/components/Discovery";
+import { DiscoveryChecklist, FindJobs, RegisterGate, useDiscovery, useJobSearch } from "@/components/Discovery";
 
 function LoginPrompt({ title, text }) {
   const navigate = useNavigate();
@@ -378,7 +378,7 @@ export function Dashboard() {
   const { user } = useAuth();
   const { data: launch } = useLaunchOffer();
   const { data } = useQuery({ queryKey: ["dashboard", user?.user_id], queryFn: () => api("/dashboard"), enabled: !!user });
-  if (!user) return <LoginPrompt title="Dashboard" text="Login to view your dashboard." />;
+  if (!user) return <RegisterGate title="Your JobRadar dashboard" />;
   const saved = data?.saved_jobs || [];
   const recommended = data?.recommended_jobs || [];
   const recent = data?.recent_jobs || [];
@@ -520,7 +520,10 @@ export function Profile() {
     }
   };
   const save = () => run("save", async () => {
-    await api("/auth/profile", { method: "PUT", body: { ...form, preferred_industries: pref } });
+    const body = { ...form, preferred_industries: pref };
+    // Candidates choose locations with the city picker under Job preferences; this old text box would undo it.
+    if (user.role === "candidate") delete body.preferred_location;
+    await api("/auth/profile", { method: "PUT", body });
     await refresh();
   }, "Profile updated");
   const changePw = () => {
@@ -543,7 +546,15 @@ export function Profile() {
             <Input label="Current Designation *" placeholder="Not Provided" {...bind("current_designation")} data-testid="profile-designation" />
             <Input label="Current Annual CTC" placeholder="Not Provided" {...bind("current_salary")} data-testid="profile-salary" />
             <Input label="Preferred Designation" placeholder="Not Provided" {...bind("preferred_designation")} data-testid="profile-pref-designation" />
-            <Input label="Preferred Location / Country" placeholder="Not Provided" {...bind("preferred_location")} data-testid="profile-location" />
+            {user.role === "candidate" ? (
+              <div data-testid="profile-location">
+                <span className="label">Preferred job locations *</span>
+                <p className="mt-1.5 text-sm text-gray-700">{(user.preferred_locations || []).join(", ") || "None chosen yet"}{user.search_all_india ? " · All India" : ""}{user.include_remote ? " · Remote" : ""}</p>
+                <p className="text-xs text-gray-500">Change them in Job preferences below.</p>
+              </div>
+            ) : (
+              <Input label="Preferred Location / Country" placeholder="Not Provided" {...bind("preferred_location")} data-testid="profile-location" />
+            )}
           </div>
           <ChipRow label="Industry">
             {INDUSTRIES_WITH_OTHER.map((c) => <Chip key={c} label={INDUSTRY_SHORT[c] || c} selected={form.industry === c} onClick={() => set("industry", c)} data-testid={`profile-industry-${c}`} />)}
