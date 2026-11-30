@@ -221,7 +221,7 @@ function SettingsCard({ ov, onSaved }) {
         <Input label="Default locations" value={s.default_locations} onChange={set("default_locations")} />
         <Input label="Max jobs per run" inputMode="numeric" value={String(s.max_items_per_run)} onChange={set("max_items_per_run")} />
         <Input label="Max jobs per company" inputMode="numeric" value={String(s.max_items_per_company)} onChange={set("max_items_per_company")} />
-        <Input label="Only jobs posted in the last (days)" inputMode="numeric" value={String(s.posted_within_days)} onChange={set("posted_within_days")} />
+        <Input label="Only jobs posted in the last (days, max 30)" inputMode="numeric" value={String(s.posted_within_days)} onChange={set("posted_within_days")} />
         <Input label="Monthly budget (USD)" inputMode="decimal" value={String(s.monthly_budget_usd)} onChange={set("monthly_budget_usd")} data-testid="apify-budget" />
         <Input label="Cap per run (USD)" inputMode="decimal" value={String(s.per_run_cap_usd)} onChange={set("per_run_cap_usd")} />
       </div>

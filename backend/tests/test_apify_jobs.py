@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,7 +18,7 @@ import pytest
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from apify_jobs import demand_pairs, linkedin_filters, linkedin_search_url, norm_url, normalise  # noqa: E402
+from apify_jobs import MAX_POSTED_DAYS, demand_pairs, linkedin_filters, linkedin_search_url, norm_url, normalise, too_old  # noqa: E402
 
 BACKEND = os.environ.get("APIFY_TEST_BACKEND_URL")
 
@@ -166,6 +166,17 @@ def test_personal_search_helpers():
     assert pair_key("Data Analyst", "Pune", ["3", "4"]) == pair_key("data analyst", "PUNE", ["4", "3"])
     assert pair_key("Data Analyst", "Pune", ["3", "4"]) != pair_key("Data Analyst", "Pune", ["4"])
     assert (years_of("2-5 years"), years_of(4), years_of(None), years_of("fresher")) == (2.0, 4.0, None, None)
+
+
+def test_jobs_older_than_30_days_are_too_old():
+    today = _today()
+    assert MAX_POSTED_DAYS == 30
+    assert not too_old(today.isoformat(), today)
+    assert not too_old((today - timedelta(days=30)).isoformat(), today), "exactly 30 days old is still allowed"
+    assert too_old((today - timedelta(days=31)).isoformat(), today)
+    assert not too_old(None, today) and not too_old("", today), "an unknown date is kept for the admin to review"
+    old = normalise(item(9, postedAt=(today - timedelta(days=45)).isoformat()))
+    assert "old_posting" not in old["flags"] and too_old(old["original_posted_at"], today)
 
 
 # --------------------------------------------------------------------------- fake Apify API
@@ -350,6 +361,31 @@ class TestApifyFlow:
         r = requests.post(f"{api}/admin/sources/run", headers=h, json={"source_ids": [sid]})
         assert r.status_code == 409 and "budget" in r.json()["detail"]
         self.db.jobs.delete_one({"job_id": manual["job_id"]})
+
+    def test_old_jobs_are_never_collected(self):
+        api, h = self.api, self.h
+        self.settings()
+        r = requests.put(f"{api}/admin/apify/settings", headers=h, json={
+            "actor_id": "yugenox/ats-jobs-search", "posted_within_days": 31, "paid_runs_approved": True})
+        assert r.status_code == 400 and "30" in r.json()["detail"]
+        self.db.app_settings.update_one({"key": "apify"}, {"$set": {"posted_within_days": 90}})  # an older saved value
+        r = requests.post(f"{api}/admin/sources", headers=h, json={
+            "name": "TEST_APIFY Old", "url": "https://job-boards.greenhouse.io/testapifyold", "enabled": True,
+            "permission_status": "Approved", "permission_note": "Public Greenhouse board"})
+        assert r.status_code == 200, r.text
+        sid = r.json()["source"]["source_id"]
+        today = _today()
+        old = (today - timedelta(days=31)).isoformat() + "T00:00:00Z"
+        edge = (today - timedelta(days=30)).isoformat() + "T00:00:00Z"
+        doc = self.run_and_import(sid, [item(71, company="TEST_APIFY Old", companyBoardUrl="https://job-boards.greenhouse.io/testapifyold", postedAt=old),
+                                        item(72, company="TEST_APIFY Old", companyBoardUrl="https://job-boards.greenhouse.io/testapifyold", postedAt=edge),
+                                        item(73, company="TEST_APIFY Old", companyBoardUrl="https://job-boards.greenhouse.io/testapifyold")], events=0)
+        assert Fake.started[-1]["input"]["postedWithinDays"] == 30, "a saved value above 30 is capped"
+        assert doc["summary"]["created"] == 2 and doc["summary"]["skipped"] == 1
+        titles = {j["title"] for j in self.db.jobs.find({"source_id": sid})}
+        assert titles == {"TEST_APIFY Travel Consultant 72", "TEST_APIFY Travel Consultant 73"}
+        log = self.db.job_import_logs.find_one({"title": "TEST_APIFY Travel Consultant 71"})
+        assert log["action"] == "skipped" and "30 days" in log["reason"]
 
     def test_poll_imports_a_run_without_webhook(self):
         api, h = self.api, self.h
