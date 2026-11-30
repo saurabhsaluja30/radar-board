@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -66,6 +66,16 @@ LI_FILTERS = {
 }
 NO_PREFERENCE = {"any", "anywhere", "all", "open", "na", "n/a", "none", "-", "not sure", "flexible"}
 PERMISSION = ["Approved", "Pending review", "Not permitted"]
+MAX_POSTED_DAYS = 30  # never collect or import a job posted more than this many days ago
+
+
+def too_old(posted_at: Optional[str], today: Optional[date] = None) -> bool:
+    """True when a posting date (YYYY-MM-DD) is more than MAX_POSTED_DAYS ago. Unknown dates aren't too old."""
+    if not posted_at:
+        return False
+    return posted_at < ((today or datetime.now(timezone.utc).date()) - timedelta(days=MAX_POSTED_DAYS)).isoformat()
+
+
 FREQUENCY = {"daily": 20, "weekly": 6.5 * 24, "manual": None}  # hours between automatic runs
 REVIEW = ["new_import", "pending_review", "approved", "rejected", "archived"]
 FINAL_STATES = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
@@ -243,8 +253,6 @@ def normalise(item: dict) -> dict:
         flags.append("incomplete")
     if desc and (len(desc) < 200 or SUSPICIOUS.search(desc)):
         flags.append("suspicious")
-    if out["original_posted_at"] and out["original_posted_at"] < (datetime.now(timezone.utc) - timedelta(days=60)).date().isoformat():
-        flags.append("old_posting")
     out["flags"] = flags
     out["dedupe_key"] = dedupe_key(company, title, location)
     out["content_hash"] = hashlib.sha1(f"{title}|{company}|{location}|{desc}|{smin}|{smax}".encode()).hexdigest()
@@ -365,7 +373,9 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
 
     async def settings() -> dict:
         s = await db.app_settings.find_one({"key": "apify"}, {"_id": 0}) or {}
-        return {k: s.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
+        out = {k: s.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
+        out["posted_within_days"] = max(1, min(int(out["posted_within_days"] or MAX_POSTED_DAYS), MAX_POSTED_DAYS))
+        return out
 
     async def apify(method: str, path: str, **kw) -> Any:
         if not token():
@@ -386,7 +396,12 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
     # ------------------------------------------------------------------ starting runs
     def actor_input(actor_id: str, srcs: List[dict], s: dict, keywords: List[str], locations: List[str]) -> dict:
         if srcs[0].get("actor_input"):
-            return dict(srcs[0]["actor_input"])
+            # A hand-written Actor input is sent as-is, except that a posting-age setting can't go past the limit.
+            out = dict(srcs[0]["actor_input"])
+            for k in ("postedWithinDays", "maxAgeDays", "daysOld"):
+                if isinstance(out.get(k), (int, float)) and out[k] > MAX_POSTED_DAYS:
+                    out[k] = MAX_POSTED_DAYS
+            return out
         if actor_id == LINKEDIN_ACTOR:
             # Source URLs: a LinkedIn company page narrows the title × location search to that company; a pasted
             # LinkedIn job-search URL is scraped as-is. "https://www.linkedin.com/jobs" means a broad search.
@@ -599,6 +614,11 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
                 continue
             if n["closed_at_source"]:
                 summary["skipped"] += 1
+                continue
+            if too_old(n["original_posted_at"], now().date()):
+                summary["skipped"] += 1
+                logs.append({"action": "skipped", "reason": f"posted more than {MAX_POSTED_DAYS} days ago",
+                             "source_id": src["source_id"], "title": n["title"], "original_url": n["original_url"]})
                 continue
             flags = list(n["flags"])
             if src.get("experience_years") is not None and not experience_fits(src["experience_years"], n["experience_min"], n["experience_max"]):
@@ -844,6 +864,8 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
         d = req.dict()
         if not re.match(r"^[\w.-]+/[\w.-]+$", d["actor_id"]):
             raise HTTPException(400, "Actor must look like username/actor-name")
+        if not 1 <= d["posted_within_days"] <= MAX_POSTED_DAYS:
+            raise HTTPException(400, f"Only jobs posted in the last 1–{MAX_POSTED_DAYS} days can be collected")
         if not 1 <= d["max_items_per_run"] <= 1000 or not 1 <= d["max_items_per_company"] <= 200:
             raise HTTPException(400, "Max items per run must be 1–1000 and per company 1–200")
         if not 0 <= d["monthly_budget_usd"] <= 500 or not 0.1 <= d["per_run_cap_usd"] <= 50:

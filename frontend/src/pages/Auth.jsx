@@ -74,7 +74,6 @@ export function Login() {
       <p className="mt-6 text-center text-sm text-gray-500">
         New to JobRadar? <Link to="/auth/register" className="font-bold text-brand hover:underline" data-testid="go-register">Create an account</Link>
       </p>
-      <p className="mt-3 text-center text-sm"><Link to="/admin" className="font-semibold text-gray-400 hover:text-brand" data-testid="login-admin-link">Admin login</Link></p>
     </AuthFrame>
   );
 }

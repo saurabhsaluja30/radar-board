@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-from apify_jobs import LINKEDIN_ACTOR, PERSONAL_TYPE, linkedin_levels
+from apify_jobs import LINKEDIN_ACTOR, PERSONAL_TYPE, linkedin_levels, too_old
 from smartmatch import candidate_lists
 
 logger = logging.getLogger("jobradar.personal_search")
@@ -117,6 +117,8 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             seen = set(await db.personal_results.distinct("job_id", {"user_id": uid}))
             jobs = await db.jobs.find({"job_id": {"$in": [j for j in job_ids if j not in seen]}},
                                       {"_id": 0, "admin_notes": 0}).to_list(None)
+            # A search can bring back a job imported earlier that is now past the age limit: don't hand it out.
+            jobs = [j for j in jobs if not too_old(j.get("original_posted_at"))]
             ranked = []
             for j in jobs:
                 try:

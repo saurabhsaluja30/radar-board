@@ -41,7 +41,6 @@ export function Account() {
           </div>
           <OrLine />
           <GoogleButton testId="account-google-btn" />
-          <button onClick={() => navigate("/admin")} className="mt-5 text-sm font-semibold text-gray-400 hover:text-brand" data-testid="account-admin-link">Admin login</button>
         </Card>
       </Page>
     );
