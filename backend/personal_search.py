@@ -182,7 +182,8 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                                                           {"_id": 0, "admin_notes": 0, "verification_score": 0}).to_list(None)}
         search = await db.personal_searches.find_one({"search_id": quota.get("search_id")},
                                                      {"_id": 0, "title": 1, "city": 1}) if quota.get("search_id") else None
-        return {"enabled": bool(s["personal_search_enabled"]), "status": status, "delivered_today": quota.get("delivered", 0),
+        enabled = bool(s["personal_search_enabled"] and s["paid_runs_approved"] and apify_helpers["token"]())
+        return {"enabled": enabled, "status": status, "delivered_today": quota.get("delivered", 0),
                 "limit": s["personal_paid_jobs"] if m.get("is_active") else s["personal_free_jobs"],
                 "is_member": bool(m.get("is_active")), "next_reset_at": next_reset_utc(t).isoformat(),
                 "searching_for": search, "started_at": quota.get("started_at") if status == "running" else None,
