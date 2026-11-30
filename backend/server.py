@@ -19,6 +19,7 @@ import bcrypt
 import httpx
 from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header, Query, Request
 from dotenv import load_dotenv
+import locations as _loc
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field
@@ -458,6 +459,7 @@ def _validate_job(job: dict):
 # Pydantic request models
 # ---------------------------------------------------------------------------
 class RegisterReq(BaseModel):
+    preferred_locations: Optional[List[str]] = None
     full_name: str
     email: EmailStr
     mobile: str
@@ -520,6 +522,8 @@ class ProfileReq(BaseModel):
     secondary_skills: Optional[List[str]] = None
     preferred_titles: Optional[List[str]] = None
     preferred_locations: Optional[List[str]] = None
+    search_all_india: Optional[bool] = None
+    include_remote: Optional[bool] = None
     preferred_country: Optional[str] = None
     notice_period: Optional[str] = None
     willing_to_relocate: Optional[bool] = None
@@ -652,6 +656,7 @@ async def register(req: RegisterReq):
         "auth_provider": "password",
         "preferred_function": req.preferred_function,
         "preferred_location": req.preferred_location,
+        "preferred_locations": _loc.canon_cities((req.preferred_locations or []) + ([req.preferred_location] if req.preferred_location else [])),
         "preferred_experience": req.preferred_experience,
         "industry": req.industry,
         "current_designation": req.current_designation,
@@ -842,6 +847,8 @@ async def update_profile(req: ProfileReq, user=Depends(get_current_user)):
               "preferred_countries", "alert_muted_industries"):
         if k in updates:
             updates[k] = list(dict.fromkeys(x.strip()[:80] for x in updates[k] if x and x.strip()))[:30]
+    if "preferred_locations" in updates:
+        updates["preferred_locations"] = _loc.canon_cities(updates["preferred_locations"])[:30]
     if "talent_db_consent" in updates and (user.get("talent_db_consent") is True) is not updates["talent_db_consent"]:
         await db.consent_records.insert_one({"consent_id": f"cs_{uuid.uuid4().hex[:12]}", "user_id": user["user_id"],
                                              "type": "talent_database", "granted": updates["talent_db_consent"],
@@ -850,8 +857,13 @@ async def update_profile(req: ProfileReq, user=Depends(get_current_user)):
         await db.consent_records.insert_one({"consent_id": f"cs_{uuid.uuid4().hex[:12]}", "user_id": user["user_id"],
                                              "type": "job_alerts", "granted": updates["job_alert_consent"],
                                              "source": "profile", "at": now_iso()})
+    # Values typed here are the candidate's own: a CV that says otherwise is flagged, never applied over them.
+    typed = {f"profile_sources.{k}": "manual" for k, v in updates.items()
+             if k in _PROFILE_SOURCE_FIELDS and v not in (None, "", []) and v != user.get(k)}
     updates["updated_at"] = now_iso()
-    await db.users.update_one({"user_id": user["user_id"]}, {"$set": updates})
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {**updates, **typed}})
+    if user.get("role") == "candidate":
+        await _resume_helpers["refresh_discrepancies"](user["user_id"])
     await _resume_helpers["set_completion"](user["user_id"])
     if user.get("role") == "candidate":
         await _sm_helpers["candidate_changed"](user["user_id"], "profile updated")
@@ -944,6 +956,16 @@ async def get_plans():
             "payments": payment_mode()}
 
 
+_PROFILE_SOURCE_FIELDS = {"current_designation", "current_company", "total_experience", "current_location",
+                          "highest_qualification", "primary_skills", "mobile", "current_salary", "expected_ctc",
+                          "notice_period", "institution", "tools", "certifications"}
+
+
+@api.get("/meta/locations")
+async def meta_locations():
+    return {"cities": _loc.city_names()}
+
+
 @api.get("/jobs")
 async def list_jobs(
     user=Depends(get_optional_user),
@@ -962,6 +984,10 @@ async def list_jobs(
 ):
     await _sm_helpers["sweep_expired"]()
     query: dict = live_job_q()
+    if user and user.get("role") == "candidate":
+        # Personal discovery: only jobs in the candidate's chosen cities (plus All India / Remote if they chose them).
+        loc = _loc.candidate_locations(user)
+        query.setdefault("$and", []).append(_loc.mongo_filter(loc["cities"], loc["all_india"], loc["remote"]))
     if function and function != "All":
         query["function"] = function
     if location:
@@ -2139,8 +2165,10 @@ async def _startup_rest():
         await db.jobs.update_one({"job_id": j["job_id"]}, {"$set": {"dedupe_key": _dedupe_key(j.get("company"), j.get("title"), j.get("location"))}})
     # One-time backfill so the talent database can filter on profile completion with an index.
     from smartmatch import profile_status as _profile_status
-    async for u in db.users.find({"role": "candidate", "profile_completion": {"$exists": False}}, {"_id": 0, "password": 0}):
-        await db.users.update_one({"user_id": u["user_id"]}, {"$set": {"profile_completion": _profile_status(u)["completion"]}})
+    # Completion is measured on the essentials since v2 (REQUIRED_FIELDS); recompute once for everyone.
+    async for u in db.users.find({"role": "candidate", "profile_completion_v": {"$ne": 2}}, {"_id": 0, "password": 0}):
+        await db.users.update_one({"user_id": u["user_id"]}, {"$set": {"profile_completion": _profile_status(u)["completion"],
+                                                                      "profile_completion_v": 2}})
     await db.jobs.update_many({"verification_status": {"$exists": False}}, {"$set": {"verification_status": "Verified"}})
     await db.jobs.update_many({"job_source": {"$exists": False}}, {"$set": {"job_source": "Other authorised source"}})
     # Undo implicit opt-outs saved by the old form (no explicit consent record) so a blank stays "not selected".

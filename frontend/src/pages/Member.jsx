@@ -13,6 +13,7 @@ import { Page } from "@/components/Layout";
 import { ALERT_NOTICE, ProfileCompletion, SmartProfileForm } from "@/components/SmartProfile";
 import { ResumeCard } from "@/components/ResumeCard";
 import { GoogleButton, OrLine } from "@/pages/Auth";
+import { DiscoveryChecklist, FindJobs, useDiscovery, useJobSearch } from "@/components/Discovery";
 
 function LoginPrompt({ title, text }) {
   const navigate = useNavigate();
@@ -389,7 +390,7 @@ export function Dashboard() {
       <div className="grid gap-8 lg:grid-cols-[1fr_380px]">
         <div className="min-w-0 space-y-12">
           <JobNotifications />
-          <ProfileCompletion compact />
+          <DashboardDiscovery />
           <Card className="flex flex-wrap items-center gap-4" data-testid="dashboard-matches">
             <div className="flex-1"><p className="h-sec">My Job Matches</p><p className="muted mt-1">Jobs ranked by how well they fit your profile, plus opportunities JobRadar shares with you.</p></div>
             <Button size="sm" title="View Matches" onClick={() => navigate("/matches")} data-testid="dashboard-matches-open" />
@@ -425,6 +426,21 @@ export function Dashboard() {
         </aside>
       </div>
     </Page>
+  );
+}
+
+// Candidates: what's left before personalised discovery unlocks, or the daily "Find jobs for me" card once it has.
+function DashboardDiscovery() {
+  const navigate = useNavigate();
+  const discovery = useDiscovery();
+  const searchQ = useJobSearch();
+  if (!discovery) return <ProfileCompletion compact />;
+  if (!discovery.ready) return <DiscoveryChecklist discovery={discovery} compact />;
+  return (
+    <div className="space-y-4" data-testid="dashboard-discovery">
+      <DiscoveryChecklist discovery={discovery} compact />
+      <FindJobs search={searchQ.data} onChange={() => searchQ.refetch()} onShow={() => navigate("/matches")} />
+    </div>
   );
 }
 
@@ -519,11 +535,12 @@ export function Profile() {
       <PageHeader title="Edit Profile" />
       <div className="grid gap-8 lg:grid-cols-[1fr_360px]">
         <Card className="space-y-5 p-8">
+          {user.role === "candidate" ? <p className="text-xs font-semibold text-brand">Fields marked * are needed to unlock personalised job discovery.</p> : null}
           <div className="grid gap-4 md:grid-cols-2">
-            <Input label="Full Name" {...bind("full_name")} data-testid="profile-name" />
+            <Input label="Full Name *" {...bind("full_name")} data-testid="profile-name" />
             <Input label="Email" value={user.email} disabled data-testid="profile-email" />
-            <Input label="Mobile" {...bind("mobile")} data-testid="profile-mobile" />
-            <Input label="Current Designation" placeholder="Not Provided" {...bind("current_designation")} data-testid="profile-designation" />
+            <Input label="Mobile *" {...bind("mobile")} data-testid="profile-mobile" />
+            <Input label="Current Designation *" placeholder="Not Provided" {...bind("current_designation")} data-testid="profile-designation" />
             <Input label="Current Annual CTC" placeholder="Not Provided" {...bind("current_salary")} data-testid="profile-salary" />
             <Input label="Preferred Designation" placeholder="Not Provided" {...bind("preferred_designation")} data-testid="profile-pref-designation" />
             <Input label="Preferred Location / Country" placeholder="Not Provided" {...bind("preferred_location")} data-testid="profile-location" />

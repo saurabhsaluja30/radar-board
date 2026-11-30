@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Bookmark, Briefcase, Building2, Calendar, ExternalLink, MapPin, Mail, Search, ThumbsDown } from "lucide-react";
+import { AlertTriangle, Bookmark, Briefcase, Building2, Calendar, ExternalLink, MapPin, Mail, ThumbsDown } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { formatDate, scoreColor } from "@/lib/constants";
@@ -10,6 +10,7 @@ import { Page } from "@/components/Layout";
 import { ALERT_NOTICE, ProfileCompletion } from "@/components/SmartProfile";
 import { areaCls } from "@/components/career";
 import { TRACK_STATUSES } from "@/pages/Tracker";
+import { DiscoveryChecklist, FindJobs, useDiscovery, useJobSearch } from "@/components/Discovery";
 
 const STAGE_LABEL = Object.fromEntries(TRACK_STATUSES.map(([k, l]) => [k, l]));
 const VERDICT_COLOR = { Suitable: "success", "Partially Suitable": "warning", "Not Currently Suitable": "error" };
@@ -142,49 +143,6 @@ export function MatchCard({ j, refresh }) {
   );
 }
 
-// "Find jobs for me": one live search a day, run in the background. The server allows only one search at a time
-// per candidate, so repeated clicks just return the current status.
-function FindJobs({ search, onChange, onShow }) {
-  const navigate = useNavigate();
-  const [busy, setBusy] = useState(false);
-  if (!search || !search.enabled) return null;
-  const running = search.status === "running";
-  const done = search.status === "done";
-  const start = async () => {
-    setBusy(true);
-    try {
-      const res = await api("/me/job-search", { method: "POST" });
-      if (res.mode === "database") notify(`You already have ${res.matches} good matches below — no new search needed today.`, "success");
-      else if (res.status === "done") notify("New jobs added to 'Found for you'.", "success");
-      else notify("Searching for jobs for you. We'll notify you when they're ready.", "success");
-      onChange();
-    } catch (e) {
-      notify(errMsg(e), "error");
-      if (String(errMsg(e)).includes("CV")) navigate("/profile");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const reset = new Date(search.next_reset_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  return (
-    <Card className="mb-6 flex flex-wrap items-center justify-between gap-4" data-testid="find-jobs">
-      <div>
-        <p className="font-extrabold">Find new jobs for me</p>
-        <p className="text-sm text-gray-500">
-          {running ? `Searching${search.searching_for ? ` for ${search.searching_for.title} in ${search.searching_for.city}` : ""}… this usually takes a minute.`
-            : done ? `Today's search found ${search.delivered_today} job${search.delivered_today === 1 ? "" : "s"} for you. Next search after ${reset}.`
-            : `We search for jobs matching your profile — up to ${search.limit} new jobs a day${search.is_member ? "" : " (members get more)"}. Resets at ${reset}.`}
-        </p>
-      </div>
-      <div className="flex gap-2">
-        {search.jobs.length ? <Button variant="outline" title={`Found for you (${search.jobs.length})`} onClick={onShow} data-testid="find-jobs-show" /> : null}
-        <Button title={running ? "Searching…" : done ? "Done for today" : "Find jobs for me"} icon={<Search className="h-4 w-4" />}
-          loading={busy} disabled={running || done || busy} onClick={start} data-testid="find-jobs-btn" />
-      </div>
-    </Card>
-  );
-}
-
 function FoundCard({ j }) {
   const navigate = useNavigate();
   return (
@@ -216,8 +174,8 @@ export default function Matches() {
   const qc = useQueryClient();
   const [tab, setTab] = useState("recommended");
   const { data, isLoading, refetch } = useQuery({ queryKey: ["my-matches", user?.user_id], queryFn: () => api("/smartmatch/me"), enabled: user?.role === "candidate" });
-  const searchQ = useQuery({ queryKey: ["my-job-search", user?.user_id], queryFn: () => api("/me/job-search"), enabled: user?.role === "candidate",
-    refetchInterval: (q) => (q.state.data?.status === "running" ? 10000 : false) });
+  const searchQ = useJobSearch();
+  const statusDiscovery = useDiscovery();
   const search = searchQ.data;
   const wasRunning = React.useRef(false);
   useEffect(() => {  // a background search just finished: refresh alerts and show what it found
@@ -226,6 +184,9 @@ export default function Matches() {
   }, [search, refetch]);
   const refresh = () => { refetch(); qc.invalidateQueries({ queryKey: ["tracker"] }); };
   const list = tab === "found" ? search?.jobs || [] : data?.[tab] || [];
+  const discovery = data?.discovery || statusDiscovery;
+  const locked = !!discovery && !discovery.ready;
+  const personal = ["found", "shared", "recommended", "strong", "recent"].includes(tab);
   const markRead = (n) => !n.read_at && api(`/smartmatch/notifications/${n.notification_id}/read`, { method: "POST" }).then(refetch).catch(() => {});
   return (
     <Page>
@@ -243,9 +204,11 @@ export default function Matches() {
                 <button className="font-bold text-brand underline" onClick={() => navigate("/profile")} data-testid="matches-alert-settings">Notification preferences</button>
               </p>
             </div>
-            <ProfileCompletion compact />
+            {locked ? (personal && list.length === 0 ? null : <DiscoveryChecklist discovery={discovery} compact />) : <ProfileCompletion compact />}
           </div>
-          {tab === "check" ? <JdCheck /> : list.length === 0 ? (
+          {tab === "check" ? <JdCheck /> : locked && personal && list.length === 0 ? (
+            <div className="mx-auto max-w-2xl" data-testid="matches-locked"><DiscoveryChecklist discovery={discovery} /></div>
+          ) : list.length === 0 ? (
             <EmptyState title="Nothing here yet" subtitle={tab === "found" ? "Use 'Find jobs for me' above and the jobs we find appear here." : tab === "shared" ? "When a new job strongly matches your profile, JobRadar alerts you here." : "New jobs that match your profile will appear here as they're added."} data-testid="matches-empty" />
           ) : (
             <div className="grid gap-4 lg:grid-cols-2" data-testid={`matches-list-${tab}`}>

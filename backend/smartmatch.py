@@ -13,6 +13,7 @@ from html import escape
 from typing import Dict, List, Optional
 
 from ops import tracked
+from locations import candidate_locations, city_hit, in_candidate_locations
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -72,6 +73,16 @@ PROFILE_FIELDS = [
     ("preferred_country", "Preferred country"), ("preferred_work_mode", "Preferred work mode"),
     ("notice_period", "Notice period"), ("employment_type_pref", "Employment type preference"),
 ]
+# The essentials that make a profile 100% complete and unlock personalised job discovery. The other
+# PROFILE_FIELDS stay optional: they improve matches but don't block anything.
+REQUIRED_FIELDS = [
+    ("full_name", "Full name"), ("mobile", "Mobile number"), ("current_designation", "Current designation"),
+    ("total_experience", "Total work experience"), ("primary_skills", "Skills"),
+    ("preferred_titles", "Preferred job titles"), ("preferred_locations", "Preferred job locations"),
+]
+PROFILE_INCOMPLETE_MSG = ("Complete your profile to 100% to discover jobs relevant to your skills, experience and "
+                          "career preferences.")
+PROFILE_READY_MSG = "Your profile is complete! JobRadar is now ready to discover relevant opportunities for you."
 
 
 MIN_RELEVANCE = 50
@@ -90,7 +101,8 @@ CANDIDATE_MATCH_FIELDS = ("primary_skills", "secondary_skills", "tools", "certif
                           "preferred_designation", "total_experience", "relevant_experience", "industry", "preferred_industries",
                           "industry_experience", "preferred_locations", "preferred_location", "preferred_country", "current_location",
                           "willing_to_relocate", "expected_ctc", "expected_ctc_currency", "preferred_work_mode", "notice_period",
-                          "employment_type_pref", "profile_status", "suspended")
+                          "employment_type_pref", "profile_status", "suspended", "search_all_india", "include_remote",
+                          "resume_profile")
 JOB_MATCH_FIELDS = ("title", "designation", "required_skills", "preferred_skills", "experience_min", "experience_max",
                     "industry_category", "function", "location", "city", "country", "work_mode", "salary_min", "salary_max",
                     "currency", "status", "verification_status", "expiry_date", "qualifications", "mandatory_requirements",
@@ -161,22 +173,71 @@ ANALYTICS_USER_FIELDS = {"_id": 0, "user_id": 1, "suspended": 1, "profile_status
                          "preferred_designation": 1, "preferred_location": 1, **{k: 1 for k, _ in PROFILE_FIELDS}}
 
 
-def profile_status(c: dict) -> dict:
-    titles, locs = candidate_lists(c)
-    present = {"preferred_titles": titles, "preferred_locations": locs}
-    missing = []
-    for k, label in PROFILE_FIELDS:
+def _missing(c: dict, fields) -> List[str]:
+    titles, _ = candidate_lists(c)
+    loc = candidate_locations(c)
+    present = {"preferred_titles": titles, "preferred_locations": loc["cities"] or (["India"] if loc["all_india"] else [])}
+    out = []
+    for k, label in fields:
         v = present.get(k, c.get(k))
         if v in (None, "", []) or (isinstance(v, list) and not [x for x in v if x]):
-            missing.append(label)
-    pct = round((len(PROFILE_FIELDS) - len(missing)) * 100 / len(PROFILE_FIELDS))
-    return {"completion": pct, "missing": missing}
+            out.append(label)
+    return out
+
+
+def profile_status(c: dict) -> dict:
+    """Completion is measured on the essentials (REQUIRED_FIELDS); the rest are listed as optional extras."""
+    missing = _missing(c, REQUIRED_FIELDS)
+    required = {k for k, _ in REQUIRED_FIELDS}
+    optional = _missing(c, [(k, label) for k, label in PROFILE_FIELDS if k not in required])
+    pct = round((len(REQUIRED_FIELDS) - len(missing)) * 100 / len(REQUIRED_FIELDS))
+    return {"completion": pct, "missing": missing, "optional_missing": optional}
+
+
+def discovery_status(c: dict) -> dict:
+    """Whether personalised job discovery is unlocked: profile essentials 100%, a CV uploaded, locations chosen."""
+    ps = profile_status(c)
+    loc = candidate_locations(c)
+    has_locations = bool(loc["cities"] or loc["all_india"])
+    has_resume = bool(c.get("has_resume"))
+    ready = ps["completion"] == 100 and has_resume and has_locations
+    steps = [{"key": "registered", "label": "Register on JobRadar", "done": True},
+             {"key": "profile", "label": "Complete your profile to 100%", "done": ps["completion"] == 100},
+             {"key": "resume", "label": "Upload your latest CV", "done": has_resume},
+             {"key": "locations", "label": "Choose your preferred job locations", "done": has_locations},
+             {"key": "smartmatch", "label": "SmartMatch finds jobs for you", "done": ready}]
+    return {"ready": ready, "completion": ps["completion"], "missing": ps["missing"], "has_resume": has_resume,
+            "has_locations": has_locations, "locations": loc, "steps": steps,
+            "message": PROFILE_READY_MSG if ready else PROFILE_INCOMPLETE_MSG,
+            "discrepancies": len(c.get("resume_discrepancies") or []), "ready_at": c.get("discovery_ready_at")}
+
+
+def ready_q() -> dict:
+    """MongoDB filter for candidates whose personalised discovery is unlocked (for background jobs)."""
+    return {"profile_completion": 100, "has_resume": True}
+
+
+def with_resume(c: dict) -> dict:
+    """The candidate as SmartMatch sees them: profile fields plus what their CV adds (skills, tools,
+    certifications, past designations, industries). Profile values always win; the CV only fills gaps or adds."""
+    rp = c.get("resume_profile") or {}
+    if not rp:
+        return c
+    out = dict(c)
+    out["secondary_skills"] = split_list(c.get("secondary_skills")) + split_list(rp.get("skills")) + split_list(rp.get("tools"))
+    out["certifications"] = split_list(c.get("certifications")) + split_list(rp.get("certifications"))
+    out["industry_experience"] = list(dict.fromkeys((c.get("industry_experience") or []) + (rp.get("industry_experience") or [])))
+    if to_num(c.get("total_experience")) is None and to_num(rp.get("total_experience")) is not None:
+        out["total_experience"] = rp["total_experience"]
+    out["_resume_titles"] = [t for t in (rp.get("designations") or []) if t]
+    return out
 
 
 def score_match(c: dict, j: dict, related_industries: list, weights: Optional[dict] = None) -> dict:
     """Score a candidate against a job. Components are computed on the default WEIGHTS scale and then rescaled
     to `weights` (admin-configured, summing to 100) so the scoring rules stay in one place."""
     comps, reasons, missing_data, flags = {}, [], [], []
+    c = with_resume(c)
     # Skills include tools and certifications confirmed from the candidate's resume.
     have = {norm_skill(s) for s in split_list(c.get("primary_skills")) + split_list(c.get("secondary_skills"))
             + split_list(c.get("tools")) + split_list(c.get("certifications"))}
@@ -207,7 +268,7 @@ def score_match(c: dict, j: dict, related_industries: list, weights: Optional[di
     job_title = j.get("title") or j.get("designation") or ""
     jt = title_tokens(job_title)
     titles, locs = candidate_lists(c)
-    cand_titles = [t for t in [c.get("current_designation")] + titles if t]
+    cand_titles = list(dict.fromkeys(t for t in [c.get("current_designation")] + titles + c.get("_resume_titles", []) if t))
     if not cand_titles:
         comps["designation"] = {"score": 0, "assessed": False, "detail": "Candidate has no current or preferred title"}
         missing_data.append("Candidate designation / preferred titles")
@@ -286,7 +347,8 @@ def score_match(c: dict, j: dict, related_industries: list, weights: Optional[di
         comps["location"] = {"score": 0, "assessed": False, "detail": "Candidate preferred locations not provided"}
         missing_data.append("Candidate preferred location")
     else:
-        hit = next((l for l in locs if l.lower() in jloc or (j.get("city") or "~").lower() in l.lower()), None)
+        hit = city_hit(j, candidate_locations(c)["cities"]) or \
+            next((l for l in locs if l.lower() in jloc or (j.get("city") or "~").lower() in l.lower()), None)
         cur_city = (c.get("current_location") or "").split(",")[0].strip().lower()
         if hit:
             s, d = 10, f"Prefers {hit}"
@@ -686,11 +748,14 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
         jobs = {j["job_id"]: j for j in await db.jobs.find(
             {"job_id": {"$in": list({m["job_id"] for m in rows})}, **eligible_q(),
              "$and": [{"$or": [{"date_published": {"$gte": since}}, {"date_published": None, "date_added": {"$gte": since}}]}]},
-            {"_id": 0, "job_id": 1, "title": 1, "company": 1, "industry_category": 1, "location": 1}).to_list(None)}
+            {"_id": 0, "job_id": 1, "title": 1, "company": 1, "industry_category": 1, "location": 1, "city": 1,
+             "region": 1, "country": 1, "work_mode": 1}).to_list(None)}
         cids = list({m["candidate_id"] for m in rows if m["job_id"] in jobs})
+        # Only candidates whose personalised discovery is unlocked get automatic alerts.
         users = {u["user_id"]: u for u in await db.users.find(
-            {"user_id": {"$in": cids}, **cand_eligible_q()},
-            {"_id": 0, "user_id": 1, "job_alert_consent": 1, "alert_muted_industries": 1}).to_list(None)}
+            {"user_id": {"$in": cids}, **cand_eligible_q(), **ready_q()},
+            {"_id": 0, "user_id": 1, "job_alert_consent": 1, "alert_muted_industries": 1, "preferred_locations": 1,
+             "preferred_location": 1, "search_all_india": 1, "include_remote": 1}).to_list(None)}
         already = {(n["candidate_id"], n["job_id"]) for n in await db.job_notifications.find(
             {"candidate_id": {"$in": cids}, "job_id": {"$in": list(jobs)}, "channel": "in_app"},
             {"_id": 0, "candidate_id": 1, "job_id": 1}).to_list(None)}
@@ -701,7 +766,7 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
         now = now_iso()
         for m in rows:
             j, u = jobs.get(m["job_id"]), users.get(m["candidate_id"])
-            if not j or not u or (m["candidate_id"], m["job_id"]) in already:
+            if not j or not u or (m["candidate_id"], m["job_id"]) in already or not in_candidate_locations(u, j):
                 continue
             if alert_pref(u) == "opted_out" or (j.get("industry_category") and j["industry_category"] in (u.get("alert_muted_industries") or [])) \
                     or today.get(u["user_id"], 0) >= st["max_per_day"]:
@@ -769,9 +834,12 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
 
     async def candidate_changed(user_id: str, reason: str = "profile updated"):
         u = await db.users.find_one({"user_id": user_id, "role": "candidate"},
-                                    {"_id": 0, **{k: 1 for k in CANDIDATE_MATCH_FIELDS}, "match_sig": 1})
+                                    {"_id": 0, **{k: 1 for k in CANDIDATE_MATCH_FIELDS}, "match_sig": 1,
+                                     "profile_completion": 1, "has_resume": 1})
         if not u or u.get("suspended") or u.get("profile_status") == "Inactive":
             return False
+        if u.get("profile_completion") != 100 or not u.get("has_resume"):
+            return False  # no background matching until discovery is unlocked; match_sig stays stale so it runs then
         sig = fields_sig(u, CANDIDATE_MATCH_FIELDS)
         if sig == u.get("match_sig"):
             return False
@@ -1329,9 +1397,20 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
         if order.index(target) > order.index(m["status"]):
             await set_match_status(m, target, None)
 
+    async def discovery_for(user: dict) -> dict:
+        d = discovery_status(user)
+        if d["ready"] and not user.get("discovery_ready_at"):
+            d["ready_at"] = now_iso()
+            d["just_ready"] = True
+            await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"discovery_ready_at": d["ready_at"]}})
+        return d
+
     @r.get("/smartmatch/profile-status")
     async def my_profile_status(user=Depends(get_current_user)):
-        return profile_status(user)
+        out = profile_status(user)
+        if user.get("role") == "candidate":
+            out["discovery"] = await discovery_for(user)
+        return out
 
     @r.post("/smartmatch/activity")
     async def activity(req: ActivityReq, user=Depends(get_current_user)):
@@ -1444,6 +1523,7 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
             raise HTTPException(status_code=403, detail="Only candidates have job matches")
         await sweep_expired()
         uid = user["user_id"]
+        disc = await discovery_for(user)
         m = await compute_membership(uid)
         is_member = m["is_active"]
         rel = await related_pairs()
@@ -1474,9 +1554,11 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
             j = jobs[jid]
             return j.get("date_published") or j.get("date_added") or ""
 
-        recent = [card(jid) for jid in sorted((jid for jid in jobs if pub(jid) >= recent_cut), key=pub, reverse=True)[:12]]
-        ranked = [card(jid) for jid in [x for x in ranked_ids if relevant(scores[x])][:12]]
-        strong = [card(jid) for jid in [x for x in ranked_ids if relevant(scores[x]) and scores[x]["match_score"] >= 80][:12]]
+        # Personalised lists: only once discovery is unlocked, and only in the candidate's chosen locations.
+        here = {jid for jid in jobs if in_candidate_locations(user, jobs[jid])} if disc["ready"] else set()
+        recent = [card(jid) for jid in sorted((jid for jid in here if pub(jid) >= recent_cut), key=pub, reverse=True)[:12]]
+        ranked = [card(jid) for jid in [x for x in ranked_ids if x in here and relevant(scores[x])][:12]]
+        strong = [card(jid) for jid in [x for x in ranked_ids if x in here and relevant(scores[x]) and scores[x]["match_score"] >= 80][:12]]
         viewed_ids, seen = [], set()
         for a in await db.candidate_job_activity.find({"candidate_id": uid, "type": "view"}, {"_id": 0, "job_id": 1}).sort("at", -1).to_list(200):
             if a["job_id"] not in seen:
@@ -1485,12 +1567,12 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
         notes = [] if alert_pref(user) == "opted_out" else await db.job_notifications.find(
             {"candidate_id": uid, "channel": "in_app", "status": "sent"}, {"_id": 0}).sort("sent_at", -1).to_list(100)
         shared = []
-        for n in notes:
+        for n in notes if disc["ready"] else []:
             c = cards.get(n["job_id"])
             if c:
                 shared.append({**c, "notification": {k: n.get(k) for k in ("notification_id", "subject", "body", "sent_at", "read_at")}})
         return {
-            "profile": profile_status(user), "alerts": {"consent": user.get("job_alert_consent") is True, "pref": alert_pref(user), "frequency": user.get("job_alert_frequency") or "Instant"},
+            "profile": profile_status(user), "discovery": disc, "alerts": {"consent": user.get("job_alert_consent") is True, "pref": alert_pref(user), "frequency": user.get("job_alert_frequency") or "Instant"},
             "recommended": ranked,
             "strong": strong,
             "recent": recent, "saved": [cards[i] for i in saved_ids if i in cards],
@@ -1508,6 +1590,10 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
         if user.get("role") != "candidate":
             raise HTTPException(status_code=403, detail="Only candidates have a matched feed")
         uid = user["user_id"]
+        disc = await discovery_for(user)
+        if not disc["ready"]:
+            return {"jobs": [], "locked": True, "discovery": disc, "relevant_total": 0, "hidden_unrelated": 0,
+                    "profile": profile_status(user)}
         is_member = (await compute_membership(uid))["is_active"]
         jobs, scores = await my_scores(user, await related_pairs())
         not_int = set(await db.candidate_job_activity.distinct("job_id", {"candidate_id": uid, "type": "not_interested"}))
@@ -1525,11 +1611,13 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
                     and (min_salary is None or (sal is not None and sal >= min_salary))
                     and (max_experience is None or (to_num(j.get("experience_min")) or 0) <= max_experience))
 
-        live = {jid: j for jid, j in jobs.items() if not job_ineligible_reason(j) and jid not in not_int}
+        live = {jid: j for jid, j in jobs.items() if not job_ineligible_reason(j) and jid not in not_int
+                and in_candidate_locations(user, j)}
         rel = [jid for jid in live if relevant(scores[jid])]
         shown = sorted((jid for jid in rel if keep(live[jid])), key=lambda jid: -scores[jid]["match_score"])[:60]
         return {"jobs": [{**serialize_job(live[jid], is_member, jid in saved_ids), "match": dict(scores[jid])} for jid in shown],
-                "relevant_total": len(rel), "hidden_unrelated": len(live) - len(rel), "profile": profile_status(user)}
+                "relevant_total": len(rel), "hidden_unrelated": len(live) - len(rel), "profile": profile_status(user),
+                "discovery": disc, "locked": False}
 
     @r.post("/smartmatch/jd-check")
     async def jd_check(req: JdCheckReq, user=Depends(get_current_user)):
@@ -1557,11 +1645,12 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
     async def relevant_count(user: dict) -> int:
         """How many live jobs would be recommended to this candidate right now (cached per candidate)."""
         jobs, scores = await my_scores(user, await related_pairs())
-        return sum(1 for jid, res in scores.items() if relevant(res) and jid in jobs and not job_ineligible_reason(jobs[jid]))
+        return sum(1 for jid, res in scores.items() if relevant(res) and jid in jobs and not job_ineligible_reason(jobs[jid])
+                   and in_candidate_locations(user, jobs[jid]))
 
     async def score_job(user: dict, job: dict) -> int:
         return score_match(user, job, await related_pairs(), await weights())["match_score"]
 
     return r, {"sweep_expired": sweep_expired, "on_tracker_status": on_tracker_status, "invalidate_jobs": invalidate_jobs,
                "job_changed": job_changed, "candidate_changed": candidate_changed, "relevant_count": relevant_count,
-               "score_job": score_job}
+               "score_job": score_job, "discovery_for": discovery_for}

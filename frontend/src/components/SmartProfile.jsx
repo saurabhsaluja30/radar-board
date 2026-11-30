@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
+import { LocationPicker } from "@/components/Discovery";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { ALERT_FREQUENCIES, CURRENCIES, EMPLOYMENT_TYPES, INDUSTRIES_WITH_OTHER, INDUSTRY_SHORT, NOTICE_PERIODS } from "@/lib/constants";
@@ -31,18 +32,69 @@ export function ProfileCompletion({ compact }) {
   );
 }
 
+const showVal = (v) => (Array.isArray(v) ? v.join(", ") : v === null || v === undefined || v === "" ? "—" : String(v));
+
+// Where the candidate's CV says something different from what they typed. Nothing changes until they choose.
+function ResumeDiscrepancies() {
+  const { user, refresh } = useAuth();
+  const { data, refetch } = useQuery({ queryKey: ["my-resume"], queryFn: () => api("/resume"), enabled: user?.role === "candidate" });
+  const [busy, setBusy] = useState(null);
+  const items = data?.discrepancies || [];
+  if (!items.length) return null;
+  const resolve = async (field, use) => {
+    setBusy(`${field}-${use}`);
+    try {
+      await api("/resume/discrepancies/resolve", { method: "POST", body: { field, use } });
+      notify(use === "resume" ? "Updated from your CV" : "Kept your profile value", "success");
+      await refetch();
+      await refresh();
+    } catch (e) {
+      notify(errMsg(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4" data-testid="sp-discrepancies">
+      <div>
+        <p className="text-sm font-bold text-amber-900">Your CV says something different</p>
+        <p className="text-xs text-amber-800">Choose which value is right. We never replace what you typed without asking.</p>
+      </div>
+      {items.map((d) => (
+        <div key={d.field} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3" data-testid={`sp-diff-${d.field}`}>
+          <div className="text-sm">
+            <p className="font-bold">{d.label}</p>
+            <p className="text-gray-600">Your profile: <b>{showVal(d.profile_value)}</b></p>
+            {d.kind === "list" && d.resume_adds?.length
+              ? <p className="text-gray-600">Your CV adds: <b>{d.resume_adds.join(", ")}</b></p>
+              : <p className="text-gray-600">Your CV: <b>{showVal(d.resume_value)}</b></p>}
+          </div>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" title="Keep my profile" loading={busy === `${d.field}-profile`} disabled={!!busy} onClick={() => resolve(d.field, "profile")} data-testid={`sp-diff-keep-${d.field}`} />
+            <Button size="sm" title="Use CV value" loading={busy === `${d.field}-resume`} disabled={!!busy} onClick={() => resolve(d.field, "resume")} data-testid={`sp-diff-use-${d.field}`} />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function SmartProfileForm() {
   const { user, refresh } = useAuth();
   const [f, setF] = useState(() => ({
     total_experience: user.total_experience ?? "", current_company: user.current_company || "", expected_ctc: user.expected_ctc ?? "",
     expected_ctc_currency: user.expected_ctc_currency || "INR", primary_skills: fromList(user.primary_skills),
     secondary_skills: fromList(user.secondary_skills), preferred_titles: fromList(user.preferred_titles || user.preferred_designation),
-    preferred_locations: fromList(user.preferred_locations || user.preferred_location), preferred_country: user.preferred_country || "",
+    preferred_country: user.preferred_country || "",
     notice_period: user.notice_period || "", willing_to_relocate: !!user.willing_to_relocate, employment_type_pref: user.employment_type_pref || "",
     profile_status: user.profile_status || "Active", job_alert_consent: user.job_alert_consent ?? null, job_alert_frequency: user.job_alert_frequency || "Instant",
     current_location: user.current_location || "", relevant_experience: user.relevant_experience ?? "", tools: fromList(user.tools),
     certifications: fromList(user.certifications), highest_qualification: user.highest_qualification || "", institution: user.institution || "",
     alert_muted_industries: user.alert_muted_industries || [],
+  }));
+  const [loc, setLoc] = useState(() => ({
+    cities: Array.isArray(user.preferred_locations) && user.preferred_locations.length ? user.preferred_locations : toList(fromList(user.preferred_locations || user.preferred_location)),
+    all_india: !!user.search_all_india, remote: !!user.include_remote,
   }));
   const [busy, setBusy] = useState(false);
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
@@ -56,7 +108,8 @@ export function SmartProfileForm() {
     try {
       const body = { ...f, total_experience: exp, relevant_experience: rel, expected_ctc: ctc, tools: toList(f.tools), certifications: toList(f.certifications),
         primary_skills: toList(f.primary_skills), secondary_skills: toList(f.secondary_skills),
-        preferred_titles: toList(f.preferred_titles), preferred_locations: toList(f.preferred_locations) };
+        preferred_titles: toList(f.preferred_titles), preferred_locations: loc.cities,
+        search_all_india: loc.all_india, include_remote: loc.remote };
       Object.keys(body).forEach((k) => (body[k] === "" || body[k] === null) && delete body[k]);
       if (f.job_alert_consent === (user.job_alert_consent ?? null)) delete body.job_alert_consent;
       await api("/auth/profile", { method: "PUT", body });
@@ -84,9 +137,11 @@ export function SmartProfileForm() {
       <div>
         <p className="h-sec">Professional preferences (SmartMatch)</p>
         <p className="muted">Used to match you with relevant jobs. Separate multiple values with commas.</p>
+        <p className="mt-1 text-xs font-semibold text-brand" data-testid="sp-essentials-note">Fields marked * are needed to unlock personalised job discovery.</p>
       </div>
+      <ResumeDiscrepancies />
       <div className="grid gap-4 md:grid-cols-2">
-        <Input label="Total work experience (years)" inputMode="decimal" {...bind("total_experience")} data-testid="sp-experience" />
+        <Input label="Total work experience (years) *" inputMode="decimal" {...bind("total_experience")} data-testid="sp-experience" />
         <Input label="Relevant experience (years)" inputMode="decimal" {...bind("relevant_experience")} data-testid="sp-rel-experience" />
         <Input label="Current company" {...bind("current_company")} data-testid="sp-company" />
         <Input label="Current location" {...bind("current_location")} data-testid="sp-current-location" />
@@ -99,14 +154,16 @@ export function SmartProfileForm() {
           </label>
         </div>
         <Input label="Preferred country" {...bind("preferred_country")} data-testid="sp-country" />
-        <Input label="Primary skills" placeholder="e.g. Recruiting, Excel, SAP" {...bind("primary_skills")} data-testid="sp-primary-skills" />
+        <Input label="Skills (primary) *" placeholder="e.g. Recruiting, Excel, SAP" {...bind("primary_skills")} data-testid="sp-primary-skills" />
         <Input label="Secondary skills" {...bind("secondary_skills")} data-testid="sp-secondary-skills" />
         <Input label="Software & tools" placeholder="e.g. Sabre, Amadeus, Tally" {...bind("tools")} data-testid="sp-tools" />
         <Input label="Certifications" {...bind("certifications")} data-testid="sp-certifications" />
         <Input label="Highest qualification" placeholder="e.g. Bachelor's, MBA" {...bind("highest_qualification")} data-testid="sp-qualification" />
         <Input label="Institution" {...bind("institution")} data-testid="sp-institution" />
-        <Input label="Preferred job titles" placeholder="e.g. HR Executive, Talent Acquisition" {...bind("preferred_titles")} data-testid="sp-titles" />
-        <Input label="Preferred locations" placeholder="e.g. Mumbai, Pune, Dubai" {...bind("preferred_locations")} data-testid="sp-locations" />
+        <Input label="Preferred job titles *" placeholder="e.g. HR Executive, Talent Acquisition" {...bind("preferred_titles")} data-testid="sp-titles" />
+      </div>
+      <div className="rounded-xl border border-gray-200 p-4" data-testid="sp-locations">
+        <LocationPicker inline label="Preferred job locations *" value={loc} onChange={setLoc} />
       </div>
       <ChipRow label="Notice period">
         {NOTICE_PERIODS.map((n) => <Chip key={n} label={n} selected={f.notice_period === n} onClick={() => set("notice_period", n)} data-testid={`sp-notice-${n}`} />)}

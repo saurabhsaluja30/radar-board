@@ -542,7 +542,10 @@ class TestApifyFlow:
         uid = f"user_testps_{name}"
         self.db.users.insert_one({"user_id": uid, "email": f"test_ps_{name}@example.com", "role": "candidate",
                                   "full_name": f"PS {name}", "preferred_titles": [title], "preferred_locations": [city],
-                                  "total_experience": years, "suspended": False, "created_at": datetime.now(timezone.utc).isoformat()})
+                                  "total_experience": years, "suspended": False, "created_at": datetime.now(timezone.utc).isoformat(),
+                                  # discovery is unlocked: essentials complete and a CV uploaded
+                                  "mobile": "9000000000", "current_designation": title or "Analyst", "primary_skills": ["excel"],
+                                  "has_resume": True, "profile_completion": 100})
         tok = f"tok_testps_{name}_{uuid.uuid4().hex[:6]}"
         self.db.user_sessions.insert_one({"session_token": tok, "user_id": uid,
                                           "expires_at": (datetime.now(timezone.utc) + td(days=1)).isoformat()})

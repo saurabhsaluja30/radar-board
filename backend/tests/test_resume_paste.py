@@ -310,3 +310,44 @@ def test_candidates_excel_export(app_ctx):
     t = client.get("/admin/talent/export", params={"format": "xlsx"}, headers=H("a_full"))
     assert t.status_code == 200 and t.headers["content-disposition"].endswith('talent_database.xlsx"')
     assert load_workbook(_io.BytesIO(t.content)).active["A1"].value
+
+
+def test_confirm_keeps_typed_values_and_flags_differences(app_ctx):
+    client, db, audits = app_ctx
+    # The candidate typed their own designation and skills before uploading a CV.
+    client.portal.call(db.users.update_one, {"user_id": "c1"}, {"$set": {
+        "current_designation": "Travel Executive", "primary_skills": ["Amadeus"], "profile_sources": {"current_designation": "manual"}}})
+    rec = client.post("/resume/paste", json={"text": CV}, headers=H("c1")).json()["resume"]
+    res = client.get("/resume", headers=H("c1")).json()
+    conflicts = {c["field"]: c for c in res["conflicts"]}
+    assert conflicts["current_designation"]["profile_value"] == "Travel Executive"
+    assert conflicts["current_designation"]["resume_value"] == "Travel Consultant"
+    assert "Amadeus" not in conflicts["primary_skills"]["resume_adds"]
+    assert res["profile_values"]["current_designation"] == "Travel Executive"
+
+    # Confirming without choosing the CV keeps the typed value and records the difference.
+    r = client.post(f"/resume/{rec['resume_id']}/confirm", headers=H("c1"), json={"fields": {
+        "current_designation": "Travel Consultant", "current_company": "Globe Travels",
+        "skills": ["air ticketing", "reservations"]}}).json()
+    assert r["kept_profile"] == ["current_designation", "primary_skills"] and "current_company" in r["saved"]
+    u = client.portal.call(db.users.find_one, {"user_id": "c1"})
+    assert u["current_designation"] == "Travel Executive" and u["primary_skills"] == ["Amadeus"]
+    assert u["current_company"] == "Globe Travels" and u["profile_sources"]["current_company"] == "resume"
+    assert {d["field"] for d in u["resume_discrepancies"]} >= {"current_designation", "primary_skills"}
+    assert u["resume_profile"]["designations"][0] == "Travel Consultant", "the CV still counts for matching"
+
+    # The candidate resolves each difference.
+    r = client.post("/resume/discrepancies/resolve", headers=H("c1"), json={"field": "primary_skills", "use": "resume"}).json()
+    u = client.portal.call(db.users.find_one, {"user_id": "c1"})
+    assert u["primary_skills"][0] == "Amadeus" and "air ticketing" in u["primary_skills"], "CV skills are added, not swapped"
+    client.post("/resume/discrepancies/resolve", headers=H("c1"), json={"field": "current_designation", "use": "profile"})
+    u = client.portal.call(db.users.find_one, {"user_id": "c1"})
+    assert u["current_designation"] == "Travel Executive" and not u["resume_discrepancies"]
+    assert client.post("/resume/discrepancies/resolve", headers=H("c1"),
+                       json={"field": "current_designation", "use": "resume"}).status_code == 400
+
+    # Choosing the CV value on the confirm screen overwrites, as asked.
+    r = client.post(f"/resume/{rec['resume_id']}/confirm", headers=H("c1"), json={
+        "fields": {"current_designation": "Travel Consultant"}, "overwrite": ["current_designation"]}).json()
+    assert r["saved"] == ["current_designation"]
+    assert client.portal.call(db.users.find_one, {"user_id": "c1"})["current_designation"] == "Travel Consultant"

@@ -55,7 +55,10 @@ export function ResumeConsent() {
   );
 }
 
-function Review({ rec, confirmed, onDone }) {
+const profileKey = (k) => PROFILE_KEY[k] || k;
+const labelFor = (f) => (FIELDS.find(([k]) => profileKey(k) === f) || [null, f.replace(/_/g, " ")])[1];
+
+function Review({ rec, confirmed, conflicts = [], profileValues = {}, onDone }) {
   const ex = rec.extracted || {};
   const has = (k) => ex[k] !== undefined && ex[k] !== null && toText(ex[k]) !== "";
   const keys = FIELDS.filter(([k]) => has(k) || ALWAYS.includes(k));
@@ -66,6 +69,9 @@ function Review({ rec, confirmed, onDone }) {
   const [use, setUse] = useState(() => Object.fromEntries(keys.map(([k]) => [k, has(k) && !isConfirmed(k)])));
   const [edu, setEdu] = useState(() => (ex.education?.length ? ex.education.map((e) => ({ ...blankEdu(), ...Object.fromEntries(Object.entries(e).map(([a, b]) => [a, b ?? ""])) })) : []));
   const [useEdu, setUseEdu] = useState(() => !!ex.education?.length && !isConfirmed("education"));
+  const conflictFor = (k) => conflicts.find((c) => c.field === profileKey(k));
+  // For fields where the CV differs from what the candidate typed, their profile value is kept unless they pick the CV.
+  const [choice, setChoice] = useState({});
   const [busy, setBusy] = useState(false);
   const setVal = (k, v) => {
     setVals((x) => ({ ...x, [k]: v }));
@@ -87,8 +93,12 @@ function Review({ rec, confirmed, onDone }) {
     if (!Object.keys(fields).length) return notify("Tick at least one detail to save", "error");
     setBusy(true);
     try {
-      await api(`/resume/${rec.resume_id}/confirm`, { method: "POST", body: { fields } });
-      notify("Profile updated from your resume", "success");
+      const overwrite = keys.filter(([k]) => use[k] && conflictFor(k) && choice[k] === "resume").map(([k]) => profileKey(k));
+      const res = await api(`/resume/${rec.resume_id}/confirm`, { method: "POST", body: { fields, overwrite } });
+      if (res?.saved?.length || !res?.kept_profile?.length) notify("Profile updated from your resume", "success");
+      if (res?.kept_profile?.length) {
+        notify(`We kept your profile values for: ${res.kept_profile.map(labelFor).join(", ")}; review differences on your profile.`);
+      }
       onDone();
     } catch (e) {
       notify(errMsg(e), "error");
@@ -119,6 +129,21 @@ function Review({ rec, confirmed, onDone }) {
                   hint={kind === "list" ? "Separate with commas" : undefined} />
               )}
               {isConfirmed(k) ? <p className="mt-1 text-xs text-amber-700">You confirmed this before — tick to replace it.</p> : null}
+              {conflictFor(k) ? (
+                <div className="mt-2 space-y-1.5 rounded-lg bg-amber-50 p-2.5 text-xs text-amber-900" data-testid={`resume-conflict-${k}`}>
+                  <p>Your profile: <b>{toText(profileValues[profileKey(k)] ?? conflictFor(k).profile_value) || "—"}</b></p>
+                  <p>Your CV: <b>{toText(conflictFor(k).resume_value) || "—"}</b>
+                    {conflictFor(k).resume_adds?.length ? <span> (adds {conflictFor(k).resume_adds.join(", ")})</span> : null}</p>
+                  <div className="flex flex-wrap gap-3 pt-0.5">
+                    {[["profile", "Keep my profile"], ["resume", "Use CV value"]].map(([v, l]) => (
+                      <label key={v} className="flex items-center gap-1.5 font-semibold">
+                        <input type="radio" name={`conflict-${k}`} className="accent-[var(--brand,#6D28D9)]" checked={(choice[k] || "profile") === v}
+                          onChange={() => setChoice((c) => ({ ...c, [k]: v }))} data-testid={`resume-conflict-${k}-${v}`} />{l}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           </div>
         ))}
@@ -281,7 +306,7 @@ export function ResumeCard() {
           </div>
           {cur.status === "failed" ? <p className="text-sm text-red-700">{cur.error || "We couldn't read this file."} Try exporting it again as PDF, or fill in your profile manually.</p> : null}
           {cur.status === "parsed" || (cur.status === "confirmed" && reviewAgain)
-            ? <Review key={cur.resume_id + cur.status} rec={cur} confirmed={data.confirmed_fields} onDone={done} /> : null}
+            ? <Review key={cur.resume_id + cur.status} rec={cur} confirmed={data.confirmed_fields} conflicts={data.conflicts || []} profileValues={data.profile_values || {}} onDone={done} /> : null}
           {cur.status === "confirmed" ? (
             <button className="text-sm font-semibold text-brand" onClick={() => setReviewAgain((v) => !v)} data-testid="resume-review-again">
               {reviewAgain ? "Hide resume details" : "Review details from this resume again"}

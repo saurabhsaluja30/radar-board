@@ -7,6 +7,7 @@ import { EXPERIENCE_RANGES, INDUSTRIES, INDUSTRIES_WITH_OTHER, INDUSTRY_SHORT, P
 import { Button, Chip, ChipRow, Input, notify } from "@/components/kit";
 import { BrandLogo } from "@/components/Layout";
 import { OpportunityNotice } from "@/components/Membership";
+import { useCities } from "@/components/Discovery";
 
 const GoogleIcon = () => (
   <svg viewBox="0 0 24 24" className="h-4 w-4"><path fill="currentColor" d="M21.35 11.1H12v2.98h5.35c-.23 1.4-1.66 4.1-5.35 4.1-3.22 0-5.85-2.67-5.85-5.96S8.78 6.26 12 6.26c1.83 0 3.06.78 3.76 1.45l2.56-2.47C16.68 3.7 14.55 2.75 12 2.75 6.9 2.75 2.75 6.9 2.75 12s4.15 9.25 9.25 9.25c5.34 0 8.88-3.75 8.88-9.04 0-.6-.07-1.07-.15-1.53z" /></svg>
@@ -88,6 +89,9 @@ export function Register() {
   const { register } = useAuth();
   const [form, setForm] = useState(EMPTY_REG);
   const [pref, setPref] = useState([]);
+  const [cities, setCities] = useState([]);
+  const [otherCity, setOtherCity] = useState("");
+  const knownCities = useCities();
   const [consent, setConsent] = useState(false);
   const [talent, setTalent] = useState(false);
   const [resume, setResume] = useState(null);
@@ -97,18 +101,25 @@ export function Register() {
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const bind = (k) => ({ value: form[k], onChange: (e) => set(k, e.target.value) });
   const toggle = (i) => setPref((p) => (p.includes(i) ? p.filter((x) => x !== i) : [...p, i]));
+  const hasCity = (c) => cities.some((x) => x.toLowerCase() === c.toLowerCase());
+  const toggleCity = (c) => setCities((l) => (hasCity(c) ? l.filter((x) => x.toLowerCase() !== c.toLowerCase()) : [...l, c]));
+  const addCity = () => {
+    const c = otherCity.trim();
+    if (c && !hasCity(c)) setCities((l) => [...l, c]);
+    setOtherCity("");
+  };
 
   const submit = async () => {
     if (!form.full_name || !form.email || !form.mobile || !form.password) return notify("Please fill all required fields", "error");
-    if (!form.industry || !form.current_designation || !form.current_salary || !form.preferred_location || !form.preferred_work_mode)
-      return notify("Complete Industry, Designation, Salary, Preferred Location & Work Mode", "error");
+    if (!form.industry || !form.current_designation || !form.current_salary || !cities.length || !form.preferred_work_mode)
+      return notify("Complete Industry, Designation, Salary, Preferred Job Locations & Work Mode", "error");
     if (form.password !== form.confirm_password) return notify("Passwords do not match", "error");
     if (!consent) return notify("Please accept the Terms & Privacy Policy", "error");
     if (resume && !/\.(pdf|docx?)$/i.test(resume.name)) return notify("Resume must be a PDF or Word (.doc or .docx) file", "error");
     if (resume && resumeCfg && resume.size > resumeCfg.max_mb * 1024 * 1024) return notify(`Resume must be under ${resumeCfg.max_mb} MB`, "error");
     setLoading(true);
     try {
-      await register({ ...form, preferred_industries: pref, email: form.email.trim(), consent, talent_db_consent: talent });
+      await register({ ...form, preferred_location: cities.join(", "), preferred_locations: cities, preferred_industries: pref, email: form.email.trim(), consent, talent_db_consent: talent });
       notify("Account created!", "success");
       // The resume uploads after the account exists, so a slow or failed upload never blocks registration.
       if (resume) {
@@ -156,9 +167,19 @@ export function Register() {
             <Chip key={c} label={INDUSTRY_SHORT[c] || c} selected={pref.includes(c)} onClick={() => toggle(c)} data-testid={`reg-pref-ind-${c}`} />
           ))}
         </ChipRow>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Input label="Preferred Designation / Job Title" placeholder="e.g. Finance Manager" {...bind("preferred_designation")} data-testid="reg-pref-designation" />
-          <Input label="Preferred Job Location / Country *" placeholder="e.g. Bengaluru or Dubai" {...bind("preferred_location")} data-testid="reg-location" />
+        <Input label="Preferred Designation / Job Title" placeholder="e.g. Finance Manager" {...bind("preferred_designation")} data-testid="reg-pref-designation" />
+        <div data-testid="reg-location">
+          <ChipRow label="Preferred Job Locations * (select one or more)">
+            {[...knownCities, ...cities.filter((c) => !knownCities.some((k) => k.toLowerCase() === c.toLowerCase()))].map((c) => (
+              <Chip key={c} label={c} selected={hasCity(c)} onClick={() => toggleCity(c)} data-testid={`reg-city-${c}`} />
+            ))}
+          </ChipRow>
+          <div className="mt-2 flex gap-2">
+            <input className="field" placeholder="Add another city" value={otherCity} onChange={(e) => setOtherCity(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addCity(); } }} data-testid="reg-city-other" />
+            <Button variant="outline" title="Add" onClick={addCity} data-testid="reg-city-add" />
+          </div>
+          <p className="mt-1 text-xs text-gray-500">We show you jobs in these locations. You can change them any time.</p>
         </div>
         <ChipRow label="Preferred Work Mode *">
           {PREF_WORK_MODES.map((m) => (

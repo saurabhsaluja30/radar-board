@@ -23,7 +23,8 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from apify_jobs import LINKEDIN_ACTOR, PERSONAL_TYPE, linkedin_levels, too_old
-from smartmatch import candidate_lists
+from locations import candidate_locations
+from smartmatch import PROFILE_INCOMPLETE_MSG, candidate_lists, discovery_status
 
 logger = logging.getLogger("jobradar.personal_search")
 
@@ -183,7 +184,10 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         search = await db.personal_searches.find_one({"search_id": quota.get("search_id")},
                                                      {"_id": 0, "title": 1, "city": 1}) if quota.get("search_id") else None
         enabled = bool(s["personal_search_enabled"] and s["paid_runs_approved"] and apify_helpers["token"]())
-        return {"enabled": enabled, "status": status, "delivered_today": quota.get("delivered", 0),
+        ready = discovery_status(user)["ready"]
+        if not ready:
+            rows = []  # personalised results stay hidden until the profile, CV and locations are complete
+        return {"enabled": enabled, "ready": ready, "status": status, "delivered_today": quota.get("delivered", 0),
                 "limit": s["personal_paid_jobs"] if m.get("is_active") else s["personal_free_jobs"],
                 "is_member": bool(m.get("is_active")), "next_reset_at": next_reset_utc(t).isoformat(),
                 "searching_for": search, "started_at": quota.get("started_at") if status == "running" else None,
@@ -203,10 +207,17 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             raise HTTPException(503, "Job search isn't available right now. Your matches below are still updated daily.")
         uid, t = user["user_id"], now()
         day = ist_day(t)
-        titles, cities = candidate_lists(user)
-        titles, cities = _dedupe(titles), _dedupe(cities)
-        if not titles or not cities:
-            raise HTTPException(400, "Add your CV or your preferred job titles and cities first.")
+        disc = discovery_status(user)
+        if not disc["ready"]:
+            raise HTTPException(400, PROFILE_INCOMPLETE_MSG if disc["completion"] < 100 else
+                                "Upload your CV first, so we can find jobs that match it." if not disc["has_resume"] else
+                                "Choose your preferred job locations first.")
+        titles, _ = candidate_lists(user)
+        titles, cities = _dedupe(titles), candidate_locations(user)["cities"]
+        if not titles or not cities:  # "All India" with no city: search India as a whole
+            cities = cities or ["India"]
+        if not titles:
+            raise HTTPException(400, "Add your preferred job titles first.")
         n = await sm_helpers["relevant_count"](user)
         if n >= s["personal_db_threshold"]:
             return {"mode": "database", "matches": n, **await status_payload(user, s)}

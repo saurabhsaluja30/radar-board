@@ -1,11 +1,12 @@
 import React, { useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bookmark, Search, SlidersHorizontal, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { EMPLOYMENT_TYPES, INDUSTRIES, INDUSTRY_SHORT, REGIONS, WORK_MODES } from "@/lib/constants";
-import { Chip, EmptyState, notify, Spinner } from "@/components/kit";
+import { Button, Card, Chip, EmptyState, notify, Spinner } from "@/components/kit";
+import { DISCOVER_TAGLINE, DISCOVER_TEXT, DiscoveryChecklist, FindJobs, LocationBar, LocationPicker, saveLocations, useDiscovery, useJobSearch } from "@/components/Discovery";
 import { MatchCard } from "@/pages/Matches";
 import { ProfileCompletion } from "@/components/SmartProfile";
 import { JobCard } from "@/components/JobCard";
@@ -20,7 +21,78 @@ function FilterGroup({ title, children }) {
   );
 }
 
+// Logged-out visitors: job discovery is personal, so the page only invites them to register.
+function ExploreVisitor() {
+  const navigate = useNavigate();
+  return (
+    <Page narrow>
+      <Card className="space-y-5 p-10 text-center" data-testid="explore-register">
+        <h1 className="h-page">Find Jobs That Match Your Profile!</h1>
+        <p className="mx-auto max-w-xl text-gray-600">{DISCOVER_TEXT}</p>
+        <Button size="lg" title="Register Now – Find Relevant Jobs" onClick={() => navigate("/auth/register")} data-testid="explore-register-btn" />
+        <p className="text-sm font-semibold text-brand">{DISCOVER_TAGLINE}</p>
+        <p className="text-sm text-gray-500">Already registered? <button className="font-bold text-brand hover:underline" onClick={() => navigate("/auth/login")} data-testid="explore-login-btn">Login</button></p>
+      </Card>
+    </Page>
+  );
+}
+
+// Candidates who haven't unlocked discovery yet: what's left to do, and their locations.
+function ExploreLocked({ discovery, onSaveLocations }) {
+  return (
+    <Page>
+      <h1 className="h-page">Find Jobs According to My Profile</h1>
+      <p className="mt-2 max-w-2xl text-gray-500">{DISCOVER_TAGLINE}</p>
+      <div className="mt-8 grid gap-6 lg:grid-cols-2" data-testid="explore-locked">
+        <DiscoveryChecklist discovery={discovery} />
+        <Card className="space-y-3">
+          <p className="h-sec">Where do you want to work?</p>
+          <p className="muted">We only show you jobs in the locations you choose.</p>
+          <LocationPicker key={JSON.stringify(discovery.locations || {})} value={discovery.locations} onSave={onSaveLocations} />
+        </Card>
+      </div>
+    </Page>
+  );
+}
+
 export default function Explore() {
+  const { user, loading, refresh } = useAuth();
+  const qc = useQueryClient();
+  const isCandidate = user?.role === "candidate";
+  const discovery = useDiscovery();
+  if (loading) return <Page><Spinner /></Page>;
+  if (!user) return <ExploreVisitor />;
+  if (!isCandidate) return <ExploreJobs />;
+  if (!discovery) return <Page><Spinner /></Page>;
+  const onSaveLocations = async (v) => {
+    await saveLocations(v);
+    await refresh();
+    qc.invalidateQueries({ queryKey: ["profile-status"] });
+    qc.invalidateQueries({ queryKey: ["match-feed"] });
+    qc.invalidateQueries({ queryKey: ["jobs"] });
+    notify("Locations saved", "success");
+  };
+  if (!discovery.ready) return <ExploreLocked discovery={discovery} onSaveLocations={onSaveLocations} />;
+  return <ExploreJobs discovery={discovery} onSaveLocations={onSaveLocations} />;
+}
+
+function DiscoverTop({ discovery, onSaveLocations }) {
+  const navigate = useNavigate();
+  const searchQ = useJobSearch();
+  return (
+    <Card className="mt-6 space-y-4 border-brand/30 bg-brand-mist" data-testid="explore-discover">
+      <div>
+        <p className="text-xl font-extrabold text-gray-900">Find Jobs According to My Profile</p>
+        <p className="mt-1 text-sm text-gray-600">Jobs below are matched to your skills, experience and preferred locations. {DISCOVER_TAGLINE}</p>
+      </div>
+      <DiscoveryChecklist discovery={discovery} compact />
+      <FindJobs search={searchQ.data} onChange={() => searchQ.refetch()} onShow={() => navigate("/matches")} />
+      <LocationBar locations={discovery.locations} onSave={onSaveLocations} />
+    </Card>
+  );
+}
+
+function ExploreJobs({ discovery, onSaveLocations }) {
   const [params] = useSearchParams();
   const { user } = useAuth();
   const qc = useQueryClient();
@@ -79,11 +151,12 @@ export default function Explore() {
   return (
     <Page>
       <h1 className="h-page">Explore Jobs</h1>
+      {isCandidate && discovery ? <DiscoverTop discovery={discovery} onSaveLocations={onSaveLocations} /> : null}
       {isCandidate ? (
         <div className="mt-4 flex flex-wrap items-center gap-2" data-testid="explore-view">
           <Chip label="Matched to my profile" selected={matched} onClick={() => setView("matched")} data-testid="explore-view-matched" />
-          <Chip label="All jobs" selected={!matched} onClick={() => setView("all")} data-testid="explore-view-all" />
-          <span className="text-xs text-gray-500">{matched ? "Only Strong and Potential matches without missing required skills." : "Every published job, including ones outside your profile."}</span>
+          <Chip label="All jobs in my locations" selected={!matched} onClick={() => setView("all")} data-testid="explore-view-all" />
+          <span className="text-xs text-gray-500">{matched ? "Only Strong and Potential matches without missing required skills." : "Every published job in your preferred locations, including ones outside your profile."}</span>
         </div>
       ) : null}
       <div className="mt-8 grid gap-8 lg:grid-cols-[280px_1fr]">

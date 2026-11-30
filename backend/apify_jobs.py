@@ -380,8 +380,11 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
     async def apify(method: str, path: str, **kw) -> Any:
         if not token():
             raise HTTPException(503, "Apify isn't configured: set APIFY_TOKEN in the server's secrets.")
-        async with httpx.AsyncClient(timeout=60) as c:
-            resp = await c.request(method, f"{api_base}/v2{path}", headers={"Authorization": f"Bearer {token()}"}, **kw)
+        try:
+            async with httpx.AsyncClient(timeout=60) as c:
+                resp = await c.request(method, f"{api_base}/v2{path}", headers={"Authorization": f"Bearer {token()}"}, **kw)
+        except httpx.HTTPError as e:  # Apify unreachable or too slow: report it instead of failing the whole request
+            raise HTTPException(502, f"Couldn't reach Apify ({type(e).__name__}). Try again in a minute.")
         if resp.status_code >= 400:
             raise HTTPException(502, f"Apify returned {resp.status_code}: {resp.text[:200]}")
         data = resp.json()

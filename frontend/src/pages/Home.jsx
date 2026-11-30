@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { BarChart3, Briefcase, CheckCircle2, Code2, CreditCard, Headphones, Plane, Send, Sparkles, UserPlus, Users } from "lucide-react";
@@ -7,6 +7,7 @@ import { useAuth } from "@/context/AuthContext";
 import { INDUSTRIES, INDUSTRY_SHORT, money } from "@/lib/constants";
 import { Button, Card } from "@/components/kit";
 import { LaunchOfferCard, useLaunchOffer } from "@/components/Membership";
+import { DISCOVER_TAGLINE, DISCOVER_TEXT, RegisterPrompt } from "@/components/Discovery";
 
 const HERO = "https://images.unsplash.com/photo-1768101225267-c6fc5678c113?crop=entropy&cs=srgb&fm=jpg&q=85&w=1600";
 const CAT_ICON = {
@@ -33,6 +34,7 @@ const WHY = [
 
 function Hero({ hidden, user }) {
   const navigate = useNavigate();
+  const [prompt, setPrompt] = useState(false);
   return (
     <section className="relative overflow-hidden bg-brand-ink">
       <img src={HERO} alt="" className="absolute inset-0 h-full w-full object-cover opacity-30" />
@@ -45,11 +47,12 @@ function Hero({ hidden, user }) {
           <h1 className="mt-6 text-4xl font-extrabold leading-[1.05] tracking-tight text-white sm:text-5xl lg:text-6xl">
             Stop Searching.<br />Start Discovering.
           </h1>
+          <p className="mt-4 text-sm font-semibold text-violet-200" data-testid="hero-tagline">{DISCOVER_TAGLINE}</p>
           <p className="mt-6 max-w-xl text-base text-violet-100 md:text-lg">
             Access carefully curated job opportunities across high-demand functions and apply directly to employers.
           </p>
           <div className="mt-10 flex flex-wrap gap-3">
-            <Button size="lg" title="Explore Jobs" onClick={() => navigate("/explore")} data-testid="hero-explore-btn" />
+            <Button size="lg" title="Explore Jobs" onClick={() => (user ? navigate("/explore") : setPrompt(true))} data-testid="hero-explore-btn" />
             <Button
               size="lg"
               variant="secondary"
@@ -60,6 +63,28 @@ function Hero({ hidden, user }) {
           </div>
         </div>
       </div>
+      <RegisterPrompt open={prompt} onClose={() => setPrompt(false)} />
+    </section>
+  );
+}
+
+function DiscoverSection({ user }) {
+  const navigate = useNavigate();
+  const candidate = user?.role === "candidate";
+  return (
+    <section className="container-x pt-16" data-testid="home-discover">
+      <Card className="flex flex-col items-start gap-5 border-brand/30 bg-brand-mist p-8 md:flex-row md:items-center md:justify-between">
+        <div className="max-w-2xl">
+          <h2 className="text-2xl font-extrabold text-gray-900">Find Jobs That Match Your Profile!</h2>
+          <p className="mt-2 text-gray-600">{DISCOVER_TEXT}</p>
+          <p className="mt-2 text-sm font-semibold text-brand">{DISCOVER_TAGLINE}</p>
+        </div>
+        {!user ? (
+          <Button size="lg" title="Register Now – Find Relevant Jobs" onClick={() => navigate("/auth/register")} data-testid="home-discover-register" />
+        ) : (
+          <Button size="lg" title={candidate ? "Find Jobs According to My Profile" : "Explore Jobs"} onClick={() => navigate("/explore")} data-testid="home-discover-find" />
+        )}
+      </Card>
     </section>
   );
 }
@@ -121,6 +146,7 @@ export default function Home() {
   return (
     <div data-testid="home-page">
       <Hero hidden={hidden} user={user} />
+      <DiscoverSection user={user} />
       <section className="container-x pt-20">
         <h2 className="text-2xl font-extrabold text-gray-900">How It Works</h2>
         <div className="mt-8 grid gap-5 md:grid-cols-4">

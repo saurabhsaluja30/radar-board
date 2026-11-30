@@ -64,6 +64,77 @@ EXTRACT_TO_PROFILE = {"phone": "mobile", "skills": "primary_skills", "current_ct
 
 class ConfirmReq(BaseModel):
     fields: Dict[str, Any]
+    # Fields where the candidate chose the CV value over a different value they had typed into their profile.
+    overwrite: List[str] = []
+
+
+class ResolveReq(BaseModel):
+    field: str
+    use: str  # "profile" or "resume"
+
+
+# Profile fields compared with the CV. A difference is flagged for the candidate to review; it is never applied
+# silently over a value they typed themselves.
+DISCREPANCY_FIELDS = [("current_designation", "Current designation", "str"), ("current_company", "Current company", "str"),
+                      ("total_experience", "Total work experience", "years"), ("current_location", "Current location", "str"),
+                      ("highest_qualification", "Highest qualification", "str"), ("primary_skills", "Skills", "list")]
+
+
+def _n(v) -> str:
+    return " ".join(str(v or "").lower().split())
+
+
+def _as_list(v) -> List[str]:
+    if isinstance(v, list):
+        return [str(x).strip() for x in v if str(x or "").strip()]
+    return [x.strip() for x in re.split(r"[,;|\n]", str(v or "")) if x.strip()]
+
+
+def resume_value(extracted: dict, field: str):
+    rev = {v: k for k, v in EXTRACT_TO_PROFILE.items()}
+    return extracted.get(field, extracted.get(rev.get(field, field)))
+
+
+def differs(kind: str, profile_v, resume_v) -> bool:
+    """True when both sides have a value and the CV says something the profile doesn't."""
+    if profile_v in (None, "", []) or resume_v in (None, "", []):
+        return False
+    if kind == "years":
+        try:
+            return abs(float(profile_v) - float(resume_v)) > 0.5
+        except (TypeError, ValueError):
+            return _n(profile_v) != _n(resume_v)
+    if kind == "list":
+        have = {_n(x) for x in _as_list(profile_v)}
+        return any(_n(x) not in have for x in _as_list(resume_v))
+    return _n(profile_v) != _n(resume_v)
+
+
+def compare_profile_resume(user: dict, extracted: dict) -> List[dict]:
+    """Profile values the candidate typed that the CV contradicts (or, for skills, adds to)."""
+    out = []
+    dismissed = user.get("resume_discrepancy_dismissed") or {}
+    for field, label, kind in DISCREPANCY_FIELDS:
+        if (user.get("profile_sources") or {}).get(field) == "resume":
+            continue  # already taken from a CV the candidate confirmed
+        pv, rv = user.get(field), resume_value(extracted or {}, field)
+        if differs(kind, pv, rv) and dismissed.get(field) != _n(rv):
+            extra = [x for x in _as_list(rv) if _n(x) not in {_n(y) for y in _as_list(pv)}] if kind == "list" else None
+            out.append({"field": field, "label": label, "kind": kind, "profile_value": pv, "resume_value": rv,
+                        "resume_adds": extra})
+    return out
+
+
+def resume_profile(extracted: dict) -> dict:
+    """What the CV adds to matching: skills, tools, certifications, designations (current and past), experience,
+    industries and education. Stored on the user and merged in by SmartMatch."""
+    ex = extracted or {}
+    hist = [h.get("title") for h in (ex.get("employment_history") or []) if isinstance(h, dict) and h.get("title")]
+    return {"skills": _as_list(ex.get("skills")), "tools": _as_list(ex.get("tools")),
+            "certifications": _as_list(ex.get("certifications")),
+            "designations": list(dict.fromkeys([d for d in [ex.get("current_designation")] + hist if d])),
+            "total_experience": ex.get("total_experience"), "industry_experience": _as_list(ex.get("industry_experience")),
+            "highest_qualification": ex.get("highest_qualification"), "education": ex.get("education") or []}
 
 
 class PasteReq(BaseModel):
@@ -222,9 +293,20 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
     async def refresh_user_resume_fields(uid: str):
         cur = await db.candidate_resumes.find_one({"candidate_id": uid, "is_current": True, "status": {"$ne": "deleted"}},
                                                   {"_id": 0, "uploaded_at": 1, "extracted": 1})
+        ex = (cur or {}).get("extracted") or {}
+        user = await db.users.find_one({"user_id": uid}, {"_id": 0, "password": 0}) or {}
         await db.users.update_one({"user_id": uid}, {"$set": {
             "has_resume": bool(cur), "resume_uploaded_at": (cur or {}).get("uploaded_at"),
-            "resume_keywords": keywords((cur or {}).get("extracted") or {})}})
+            "resume_keywords": keywords(ex), "resume_profile": resume_profile(ex) if ex else {},
+            "resume_discrepancies": compare_profile_resume(user, ex) if ex else []}})
+
+    async def refresh_discrepancies(uid: str):
+        """Recheck the profile against the current CV (after the candidate edits their profile)."""
+        cur = await db.candidate_resumes.find_one({"candidate_id": uid, "is_current": True, "status": {"$ne": "deleted"}},
+                                                  {"_id": 0, "extracted": 1})
+        user = await db.users.find_one({"user_id": uid}, {"_id": 0, "password": 0}) or {}
+        await db.users.update_one({"user_id": uid}, {"$set": {
+            "resume_discrepancies": compare_profile_resume(user, (cur or {}).get("extracted") or {}) if cur else []}})
 
     async def set_completion(uid: str):
         u = await db.users.find_one({"user_id": uid}, {"_id": 0, "password": 0})
@@ -279,8 +361,13 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
                                                {"_id": 0, "enc_key": 0, "enc_key_wrapped": 0, "storage_path": 0, "lock_until": 0, "raw_text": 0}
                                                ).sort("version", -1).to_list(20)
         s = await settings()
-        return {"resumes": recs, "current": next((x for x in recs if x.get("is_current")), None),
+        cur = next((x for x in recs if x.get("is_current")), None)
+        return {"resumes": recs, "current": cur,
                 "confirmed_fields": user.get("confirmed_fields") or [],
+                "discrepancies": user.get("resume_discrepancies") or [],
+                # What the confirm screen needs to show "profile says X / CV says Y" before anything is saved.
+                "conflicts": compare_profile_resume(user, (cur or {}).get("extracted") or {}) if cur else [],
+                "profile_values": {f: user.get(f) for f, _, _ in DISCREPANCY_FIELDS},
                 "talent_db_consent": user.get("talent_db_consent") is True,
                 "uploads_enabled": s["uploads_enabled"], "max_mb": s["max_mb"]}
 
@@ -395,22 +482,61 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
         if rec["status"] not in ("parsed", "confirmed"):
             raise HTTPException(409, "This resume hasn't finished processing yet")
         updates: dict = {}
+        kept: List[str] = []
+        sources = user.get("profile_sources") or {}
+        kinds = {f: kind for f, _, kind in DISCREPANCY_FIELDS}
         for k, v in (req.fields or {}).items():
             k = EXTRACT_TO_PROFILE.get(k, k)
             if k in CONFIRMABLE:
                 val = _coerce(k, CONFIRMABLE[k], v)
-                if val is not None:
-                    updates[k] = val
-        if not updates:
+                if val is None:
+                    continue
+                cur = user.get(k)
+                typed = cur not in (None, "", []) and sources.get(k) != "resume"
+                changes = differs(kinds.get(k, "list" if isinstance(val, list) else "str"), cur, val) if typed else False
+                if changes and k not in (req.overwrite or []):
+                    kept.append(k)  # the candidate typed something else: keep it and flag the difference
+                    continue
+                if changes and isinstance(val, list) and kinds.get(k) == "list":
+                    val = list(dict.fromkeys(_as_list(cur) + val))  # "use CV" for skills adds the CV's skills
+                updates[k] = val
+        if not updates and not kept:
             raise HTTPException(400, "Nothing to save")
         confirmed = sorted(set(user.get("confirmed_fields") or []) | set(updates))
+        src = {f"profile_sources.{k}": "resume" for k in updates}
         await db.users.update_one({"user_id": user["user_id"]},
-                                  {"$set": {**updates, "confirmed_fields": confirmed, "updated_at": now_iso()}})
+                                  {"$set": {**updates, **src, "confirmed_fields": confirmed, "updated_at": now_iso()}})
         await db.candidate_resumes.update_one({"resume_id": rid}, {"$set": {"status": "confirmed", "confirmed_at": now_iso()}})
+        await refresh_discrepancies(user["user_id"])
         await set_completion(user["user_id"])
         if on_profile_change:
             await on_profile_change(user["user_id"], "resume details confirmed")
-        return {"ok": True, "saved": sorted(updates), "confirmed_fields": confirmed}
+        fresh = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0, "resume_discrepancies": 1}) or {}
+        return {"ok": True, "saved": sorted(updates), "kept_profile": sorted(kept), "confirmed_fields": confirmed,
+                "discrepancies": fresh.get("resume_discrepancies") or []}
+
+    @r.post("/resume/discrepancies/resolve")
+    async def resolve_discrepancy(req: ResolveReq, user=Depends(require_candidate)):
+        """The candidate decides which value is right: keep their profile value, or take the CV's."""
+        d = next((x for x in (user.get("resume_discrepancies") or []) if x["field"] == req.field), None)
+        if not d or req.use not in ("profile", "resume"):
+            raise HTTPException(400, "Nothing to resolve for this field")
+        uid = user["user_id"]
+        if req.use == "resume":
+            val = list(dict.fromkeys(_as_list(d["profile_value"]) + _as_list(d["resume_value"]))) if d["kind"] == "list" \
+                else _coerce(req.field, CONFIRMABLE.get(req.field, "str"), d["resume_value"])
+            await db.users.update_one({"user_id": uid}, {"$set": {req.field: val, f"profile_sources.{req.field}": "resume",
+                                                                  "updated_at": now_iso()}})
+        else:
+            await db.users.update_one({"user_id": uid}, {"$set": {
+                f"resume_discrepancy_dismissed.{req.field}": _n(d["resume_value"]),
+                f"profile_sources.{req.field}": "manual"}})
+        await refresh_discrepancies(uid)
+        await set_completion(uid)
+        if on_profile_change:
+            await on_profile_change(uid, "resume difference resolved")
+        fresh = await db.users.find_one({"user_id": uid}, {"_id": 0, "resume_discrepancies": 1}) or {}
+        return {"ok": True, "discrepancies": fresh.get("resume_discrepancies") or []}
 
     async def shred(rec: dict) -> str:
         how = "text_removed"  # pasted text: nothing in object storage
@@ -731,4 +857,4 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
             logger.info(f"Wrapped {n} legacy resume key(s) with RESUME_KEK")
         return n
 
-    return r, {"set_completion": set_completion, "permissions": PERMISSIONS, "wrap_legacy_keys": wrap_legacy_keys}
+    return r, {"set_completion": set_completion, "refresh_discrepancies": refresh_discrepancies, "permissions": PERMISSIONS, "wrap_legacy_keys": wrap_legacy_keys}
