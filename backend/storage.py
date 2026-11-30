@@ -7,6 +7,7 @@ stored bytes permanently unreadable, and delete_object additionally overwrites t
 STORAGE_BACKEND=local writes to a folder instead; it is for local development and tests only.
 """
 import base64
+import hashlib
 import os
 from pathlib import Path
 
@@ -129,10 +130,16 @@ def kek() -> bytes | None:
     raw = (os.environ.get("RESUME_KEK") or "").strip()
     if not raw:
         return None
-    key = base64.b64decode(raw)
-    if len(key) != 32:
-        raise ValueError("RESUME_KEK must be 32 bytes, base64 encoded")
-    return key
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except ValueError:
+        key = b""
+    if len(key) == 32:
+        return key
+    if len(raw) < 20:
+        raise ValueError("RESUME_KEK must be 32 bytes base64, or a passphrase of at least 20 characters")
+    # Passphrase form: derive a stable 32-byte key.
+    return hashlib.sha256(("jobradar-resume-kek:" + raw).encode()).digest()
 
 
 def wrap_key(key: bytes) -> str:
