@@ -981,12 +981,16 @@ async def list_jobs(
     region: Optional[str] = None,
     country: Optional[str] = None,
     featured: Optional[bool] = None,
+    designation: Optional[str] = None,
+    max_experience: Optional[float] = None,
+    my_locations: bool = False,
     sort: str = "newest",
     limit: int = 50,
 ):
     await _sm_helpers["sweep_expired"]()
     query: dict = live_job_q()
-    if user and user.get("role") == "candidate":
+    # Explore lists every published job; the candidate's own cities apply only when asked for.
+    if my_locations and user and user.get("role") == "candidate":
         # Personal discovery: only jobs in the candidate's chosen cities (plus All India / Remote if they chose them).
         loc = _loc.candidate_locations(user)
         query.setdefault("$and", []).append(_loc.mongo_filter(loc["cities"], loc["all_india"], loc["remote"]))
@@ -1008,6 +1012,12 @@ async def list_jobs(
         query["experience_required"] = {"$regex": re.escape(experience), "$options": "i"}
     if featured is not None:
         query["featured"] = featured
+    if designation:
+        rx = {"$regex": re.escape(designation), "$options": "i"}
+        query.setdefault("$and", []).append({"$or": [{"title": rx}, {"designation": rx}]})
+    if max_experience is not None:
+        query.setdefault("$and", []).append({"$or": [{"experience_min": {"$lte": max_experience}},
+                                                     {"experience_min": None}, {"experience_min": {"$exists": False}}]})
     if q:
         rx = {"$regex": re.escape(q), "$options": "i"}
         query["$or"] = [{"title": rx}, {"company": rx}, {"required_skills": rx}, {"description": rx}]

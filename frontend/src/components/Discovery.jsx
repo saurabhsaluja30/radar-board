@@ -1,13 +1,53 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, Circle, MapPin, Search, X } from "lucide-react";
+import { CheckCircle2, Circle, ExternalLink, FileUp, MapPin, Search, Sparkles, Unlock, UserCheck, UserPlus, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { Button, Card, Chip, errMsg, Modal, notify, Switch } from "@/components/kit";
 
 export const DISCOVER_TAGLINE = "Don't search through thousands of jobs. Discover the ones that match your profile.";
 export const DISCOVER_TEXT = "Register on JobRadar, complete your profile and upload your resume to discover job opportunities matched to your skills, experience and preferred location.";
+
+const HOW_STEPS = [
+  { icon: UserPlus, title: "Register on JobRadar", desc: "Create your account to access published job opportunities and career tools." },
+  { icon: Search, title: "Explore All Published Jobs", desc: "Browse available job opportunities and use filters to find jobs that interest you.", tag: "Open to every registered candidate" },
+  { icon: UserCheck, title: "Complete Your Profile", desc: "Add your skills, experience, designation, industry, education and preferred job locations. Complete your profile to 100%." },
+  { icon: FileUp, title: "Upload Your Latest Resume", desc: "Upload your resume so JobRadar can understand your professional background, skills and experience." },
+  { icon: Unlock, title: "Unlock Find My Jobs", desc: "Once your profile reaches 100% and your resume is uploaded, access personalised job matching.", tag: "Personalised" },
+  { icon: Sparkles, title: "Discover Relevant Opportunities", desc: "JobRadar identifies suitable opportunities based on your profile, resume, experience and preferred locations." },
+  { icon: ExternalLink, title: "Apply for Jobs", desc: "Review job details and apply directly through the original employer or recruiter application link." },
+];
+
+export function HowItWorks({ className = "" }) {
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  return (
+    <section className={className} data-testid="how-it-works">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-extrabold text-gray-900">How JobRadar Works</h2>
+          <p className="mt-1 text-sm text-gray-500">Steps 1–2 let you browse every job. Steps 3–5 unlock jobs matched to you.</p>
+        </div>
+        {!user ? <Button title="Register Now" onClick={() => navigate("/auth/register")} data-testid="how-register-btn" /> : null}
+      </div>
+      <ol className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {HOW_STEPS.map((s, i) => (
+          <li key={s.title} className={`fade-up rounded-2xl border p-5 ${i >= 2 && i <= 4 ? "border-brand/30 bg-brand-mist" : "border-gray-200 bg-white"}`}
+            style={{ animationDelay: `${i * 60}ms` }} data-testid={`how-step-${i + 1}`}>
+            <div className="flex items-center gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand text-white"><s.icon className="h-5 w-5" /></span>
+              <span className="text-xs font-bold uppercase tracking-wider text-brand">Step {i + 1}</span>
+            </div>
+            <p className="mt-3 font-extrabold text-gray-900">{s.title}</p>
+            <p className="mt-1 text-sm text-gray-600">{s.desc}</p>
+            {s.tag ? <span className="mt-3 inline-block rounded-full bg-brand-soft px-2.5 py-0.5 text-[11px] font-bold text-brand">{s.tag}</span> : null}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
 
 // Shown to logged-out visitors who try to look for jobs: discovery is personal, so they register first.
 export function RegisterPrompt({ open, onClose }) {

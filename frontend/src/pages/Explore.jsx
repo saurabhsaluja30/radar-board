@@ -6,7 +6,7 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { EMPLOYMENT_TYPES, INDUSTRIES, INDUSTRY_SHORT, REGIONS, WORK_MODES } from "@/lib/constants";
 import { Button, Card, Chip, EmptyState, notify, Spinner } from "@/components/kit";
-import { DISCOVER_TAGLINE, DISCOVER_TEXT, DiscoveryChecklist, FindJobs, LocationBar, LocationPicker, saveLocations, useDiscovery, useJobSearch } from "@/components/Discovery";
+import { DISCOVER_TAGLINE, DISCOVER_TEXT, DiscoveryChecklist, FindJobs, HowItWorks, LocationBar, saveLocations, useDiscovery, useJobSearch } from "@/components/Discovery";
 import { MatchCard } from "@/pages/Matches";
 import { ProfileCompletion } from "@/components/SmartProfile";
 import { JobCard } from "@/components/JobCard";
@@ -33,25 +33,18 @@ function ExploreVisitor() {
         <p className="text-sm font-semibold text-brand">{DISCOVER_TAGLINE}</p>
         <p className="text-sm text-gray-500">Already registered? <button className="font-bold text-brand hover:underline" onClick={() => navigate("/auth/login")} data-testid="explore-login-btn">Login</button></p>
       </Card>
+      <HowItWorks className="mt-12" />
     </Page>
   );
 }
 
-// Candidates who haven't unlocked discovery yet: what's left to do, and their locations.
-function ExploreLocked({ discovery, onSaveLocations }) {
+// Candidates who haven't unlocked Find My Jobs yet: they still browse every job, this shows what's left to do.
+function FindMyJobsLocked({ discovery }) {
   return (
-    <Page>
-      <h1 className="h-page">Find Jobs According to My Profile</h1>
-      <p className="mt-2 max-w-2xl text-gray-500">{DISCOVER_TAGLINE}</p>
-      <div className="mt-8 grid gap-6 lg:grid-cols-2" data-testid="explore-locked">
-        <DiscoveryChecklist discovery={discovery} />
-        <Card className="space-y-3">
-          <p className="h-sec">Where do you want to work?</p>
-          <p className="muted">We only show you jobs in the locations you choose.</p>
-          <LocationPicker key={JSON.stringify(discovery.locations || {})} value={discovery.locations} onSave={onSaveLocations} />
-        </Card>
-      </div>
-    </Page>
+    <div className="mt-6 space-y-3" data-testid="explore-locked">
+      <p className="text-sm text-gray-600"><b className="text-gray-900">Find My Jobs</b> unlocks when your profile is 100% complete and your resume is uploaded. Until then you can browse every published job below.</p>
+      <DiscoveryChecklist discovery={discovery} compact />
+    </div>
   );
 }
 
@@ -63,7 +56,6 @@ export default function Explore() {
   if (loading) return <Page><Spinner /></Page>;
   if (!user) return <ExploreVisitor />;
   if (!isCandidate) return <ExploreJobs />;
-  if (!discovery) return <Page><Spinner /></Page>;
   const onSaveLocations = async (v) => {
     await saveLocations(v);
     await refresh();
@@ -72,7 +64,6 @@ export default function Explore() {
     qc.invalidateQueries({ queryKey: ["jobs"] });
     notify("Locations saved", "success");
   };
-  if (!discovery.ready) return <ExploreLocked discovery={discovery} onSaveLocations={onSaveLocations} />;
   return <ExploreJobs discovery={discovery} onSaveLocations={onSaveLocations} />;
 }
 
@@ -82,7 +73,7 @@ function DiscoverTop({ discovery, onSaveLocations }) {
   return (
     <Card className="mt-6 space-y-4 border-brand/30 bg-brand-mist" data-testid="explore-discover">
       <div>
-        <p className="text-xl font-extrabold text-gray-900">Find Jobs According to My Profile</p>
+        <p className="text-xl font-extrabold text-gray-900">Find My Jobs</p>
         <p className="mt-1 text-sm text-gray-600">Jobs below are matched to your skills, experience and preferred locations. {DISCOVER_TAGLINE}</p>
       </div>
       <DiscoveryChecklist discovery={discovery} compact />
@@ -102,9 +93,11 @@ function ExploreJobs({ discovery, onSaveLocations }) {
   const [mode, setMode] = useState("All");
   const [sort, setSort] = useState("newest");
   const isCandidate = user?.role === "candidate";
-  // Signed-in candidates see jobs that match their profile by default; "All jobs" stays available.
-  const [view, setView] = useState(params.get("view") === "all" ? "all" : "matched");
-  const matched = isCandidate && view === "matched";
+  // Explore starts with every published job; "Matched to my profile" opens once Find My Jobs is unlocked.
+  const ready = !!discovery?.ready;
+  const [view, setView] = useState(params.get("view") === "matched" ? "matched" : "all");
+  const matched = isCandidate && ready && view === "matched";
+  const [mine, setMine] = useState(false);
   const [extra, setExtra] = useState({ location: "", designation: "", max_experience: "", min_salary_lpa: "", employment_type: "All" });
   const setX = (k) => (e) => setExtra((x) => ({ ...x, [k]: e.target.value }));
   const feedQuery = {
@@ -115,9 +108,13 @@ function ExploreJobs({ discovery, onSaveLocations }) {
   };
   const feed = useQuery({ queryKey: ["match-feed", feedQuery, user?.user_id], queryFn: () => api("/smartmatch/feed", { query: feedQuery }), enabled: matched });
 
+  const listQuery = {
+    q, industry_category: cat, region, work_mode: mode, sort, limit: 100, location: extra.location.trim(), designation: extra.designation.trim(),
+    ...(extra.max_experience !== "" ? { max_experience: extra.max_experience } : {}), ...(mine ? { my_locations: true } : {}),
+  };
   const { data, isLoading } = useQuery({
-    queryKey: ["jobs", q, cat, region, mode, sort, user?.user_id],
-    queryFn: () => api("/jobs", { query: { q, industry_category: cat, region, work_mode: mode, sort, limit: 60 }, auth: !!user }),
+    queryKey: ["jobs", listQuery, user?.user_id],
+    queryFn: () => api("/jobs", { query: listQuery, auth: !!user }),
     enabled: !matched,
   });
   const jobs = data?.jobs || [];
@@ -151,12 +148,13 @@ function ExploreJobs({ discovery, onSaveLocations }) {
   return (
     <Page>
       <h1 className="h-page">Explore Jobs</h1>
-      {isCandidate && discovery ? <DiscoverTop discovery={discovery} onSaveLocations={onSaveLocations} /> : null}
+      {isCandidate && discovery ? (ready ? <DiscoverTop discovery={discovery} onSaveLocations={onSaveLocations} /> : <FindMyJobsLocked discovery={discovery} />) : null}
       {isCandidate ? (
         <div className="mt-4 flex flex-wrap items-center gap-2" data-testid="explore-view">
-          <Chip label="Matched to my profile" selected={matched} onClick={() => setView("matched")} data-testid="explore-view-matched" />
-          <Chip label="All jobs in my locations" selected={!matched} onClick={() => setView("all")} data-testid="explore-view-all" />
-          <span className="text-xs text-gray-500">{matched ? "Only Strong and Potential matches without missing required skills." : "Every published job in your preferred locations, including ones outside your profile."}</span>
+          <Chip label="All published jobs" selected={!matched} onClick={() => setView("all")} data-testid="explore-view-all" />
+          {ready ? <Chip label="Matched to my profile" selected={matched} onClick={() => setView("matched")} data-testid="explore-view-matched" /> : null}
+          {!matched ? <Chip label="Only my preferred locations" selected={mine} onClick={() => setMine(!mine)} data-testid="explore-my-locations" /> : null}
+          <span className="text-xs text-gray-500">{matched ? "Only Strong and Potential matches without missing required skills." : "Every active, verified job on JobRadar. Use the filters to narrow it down."}</span>
         </div>
       ) : null}
       <div className="mt-8 grid gap-8 lg:grid-cols-[280px_1fr]">
@@ -194,7 +192,14 @@ function ExploreJobs({ discovery, onSaveLocations }) {
                 {EMPLOYMENT_TYPES.filter((t) => t !== "Any").map((t) => <option key={t} value={t}>{t}</option>)}
               </select>
             </div>
-          ) : null}
+          ) : (
+            <div className="space-y-3" data-testid="explore-more-filters">
+              <p className="text-xs font-bold uppercase tracking-wider text-gray-400">More filters</p>
+              <input className="field" placeholder="Location (e.g. Pune)" value={extra.location} onChange={setX("location")} data-testid="ef-location" />
+              <input className="field" placeholder="Designation (e.g. Recruiter)" value={extra.designation} onChange={setX("designation")} data-testid="ef-designation" />
+              <input className="field" type="number" min="0" placeholder="My experience (yrs)" value={extra.max_experience} onChange={setX("max_experience")} data-testid="ef-experience" />
+            </div>
+          )}
           {user && !matched && (savedSearches.length > 0 || hasFilters) ? (
             <FilterGroup title="Saved searches">
               <div className="flex flex-wrap gap-2" data-testid="saved-searches-row">

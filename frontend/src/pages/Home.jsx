@@ -1,13 +1,13 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { BarChart3, Briefcase, CheckCircle2, Code2, CreditCard, Headphones, Plane, Send, Sparkles, UserPlus, Users } from "lucide-react";
+import { BarChart3, Briefcase, CheckCircle2, Code2, Headphones, Plane, Users } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { INDUSTRIES, INDUSTRY_SHORT, money } from "@/lib/constants";
 import { Button, Card } from "@/components/kit";
 import { LaunchOfferCard, useLaunchOffer } from "@/components/Membership";
-import { DISCOVER_TAGLINE, DISCOVER_TEXT, RegisterPrompt } from "@/components/Discovery";
+import { DISCOVER_TAGLINE, DISCOVER_TEXT, HowItWorks, RegisterPrompt } from "@/components/Discovery";
 
 const HERO = "https://images.unsplash.com/photo-1768101225267-c6fc5678c113?crop=entropy&cs=srgb&fm=jpg&q=85&w=1600";
 const CAT_ICON = {
@@ -17,12 +17,6 @@ const CAT_ICON = {
   "Travel & Hospitality": Plane,
   "BPO / Customer Experience": Headphones,
 };
-const STEPS = [
-  { icon: UserPlus, title: "Register", desc: "Create your free JobRadar account in seconds." },
-  { icon: CreditCard, title: "Choose a membership", desc: "Pick a plan that fits your job search." },
-  { icon: Sparkles, title: "Discover curated jobs", desc: "Browse hand-picked, relevant opportunities." },
-  { icon: Send, title: "Apply directly", desc: "Apply to employers using direct links." },
-];
 const WHY = [
   "Curated opportunities, not endless listings",
   "Saves hours of job-search time",
@@ -82,7 +76,7 @@ function DiscoverSection({ user }) {
         {!user ? (
           <Button size="lg" title="Register Now – Find Relevant Jobs" onClick={() => navigate("/auth/register")} data-testid="home-discover-register" />
         ) : (
-          <Button size="lg" title={candidate ? "Find Jobs According to My Profile" : "Explore Jobs"} onClick={() => navigate("/explore")} data-testid="home-discover-find" />
+          <Button size="lg" title={candidate ? "Find My Jobs" : "Explore Jobs"} onClick={() => navigate("/explore")} data-testid="home-discover-find" />
         )}
       </Card>
     </section>
@@ -139,26 +133,12 @@ export default function Home() {
   const { user } = useAuth();
   const { data: launch } = useLaunchOffer();
   const hidden = !!launch?.plans_hidden;
-  const steps = hidden
-    ? STEPS.map((s, i) => (i === 1 ? { ...s, title: "Get free access", desc: "Our first members get free full access." } : s))
-    : STEPS;
   const { data: plansData } = useQuery({ queryKey: ["plans"], queryFn: () => api("/plans", { auth: false }) });
   return (
     <div data-testid="home-page">
       <Hero hidden={hidden} user={user} />
       <DiscoverSection user={user} />
-      <section className="container-x pt-20">
-        <h2 className="text-2xl font-extrabold text-gray-900">How It Works</h2>
-        <div className="mt-8 grid gap-5 md:grid-cols-4">
-          {steps.map((s, i) => (
-            <Card key={s.title} className="fade-up" style={{ animationDelay: `${i * 80}ms` }}>
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-brand-soft"><s.icon className="h-5 w-5 text-brand" /></span>
-              <p className="mt-4 font-extrabold text-gray-900">Step {i + 1}: {s.title}</p>
-              <p className="mt-1 text-sm text-gray-500">{s.desc}</p>
-            </Card>
-          ))}
-        </div>
-      </section>
+      <HowItWorks className="container-x pt-20" />
       <Categories />
       <section className="container-x">
         <h2 className="text-2xl font-extrabold text-gray-900">Why JobRadar</h2>
