@@ -1224,7 +1224,11 @@ def build_router(db, get_current_user, require_admin, compute_membership, now_ut
                     "messages": [], "draft": [], "questions": [], "ready": False, "status": "active",
                     "resume_id": None, "created_at": now_iso(), "updated_at": now_iso()}
             await db.ai_writer_sessions.insert_one(dict(sess))
-            sess = await writer_turn(user, sess, story)
+            try:
+                sess = await writer_turn(user, sess, story)
+            except Exception:
+                await db.ai_writer_sessions.delete_one({"session_id": sess["session_id"]})
+                raise
             await record_usage(user, "resume_generation", sess["session_id"])
         return {"session": sess}
 
@@ -1266,14 +1270,15 @@ def build_router(db, get_current_user, require_admin, compute_membership, now_ut
         if existing:
             await db.resumes.update_one({"resume_id": sess["resume_id"]}, {"$set": {
                 "title": title, "sections": norm_sections(sess["draft"]), "template": template,
-                "personal": sess["personal"], "updated_at": now_iso()}})
+                "personal": sess["personal"], "resume_type": sess["resume_type"],
+                "target_job": sess.get("target_role", ""), "updated_at": now_iso()}})
             resume_id = sess["resume_id"]
         else:
             doc = await save_resume(user, title, sess["resume_type"], sess["personal"], sess["draft"],
                                     sess.get("target_role", ""), "ai_writer", template)
             resume_id = doc["resume_id"]
         await db.ai_writer_sessions.update_one({"session_id": session_id}, {"$set": {
-            "status": "approved", "resume_id": resume_id, "updated_at": now_iso()}})
+            "status": "approved", "resume_id": resume_id, "template": template, "updated_at": now_iso()}})
         return {"resume_id": resume_id}
 
     @r.delete("/career/ai-writer/sessions/{session_id}")

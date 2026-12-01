@@ -67,7 +67,7 @@ function PastSessions() {
       <p className="h-sec mb-3">Your AI Resume Writer conversations</p>
       <div className="space-y-2">
         {items.map((s) => (
-          <Card key={s.session_id} className="flex items-center justify-between gap-4 py-3.5" data-testid={`aiw-past-${s.session_id}`}>
+          <Card key={s.session_id} className="flex flex-wrap items-center justify-between gap-3 py-3.5" data-testid={`aiw-past-${s.session_id}`}>
             <div className="min-w-0">
               <p className="truncate font-bold">{s.target_role || (s.resume_type === "fresher" ? "Fresher resume" : "Experienced resume")}</p>
               <p className="text-xs text-gray-500">Last updated {formatDate(s.updated_at)}</p>
@@ -181,10 +181,11 @@ export function AiWriterSession() {
   const { data, isLoading, isError } = useQuery({ queryKey: ["ai-writer", id], queryFn: () => api(`/career/ai-writer/sessions/${id}`) });
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
-  const [template, setTemplate] = useState("classic");
+  const [template, setTemplate] = useState(null);
   const [approving, setApproving] = useState(false);
   const endRef = useRef(null);
   const sess = data?.session;
+  const tpl = template || sess?.template || "classic";
   useEffect(() => { endRef.current?.scrollIntoView({ block: "nearest" }); }, [sess?.messages?.length, sending]);
   if (isLoading) return <Page><Spinner /></Page>;
   if (isError || !sess) return <Page><Card data-testid="aiw-not-found">This conversation could not be found.</Card></Page>;
@@ -203,9 +204,10 @@ export function AiWriterSession() {
     }
   };
   const approve = async () => {
+    if (sess.resume_id && !window.confirm("This replaces your saved resume with the AI draft. Any edits you made in the resume editor will be lost. Continue?")) return;
     setApproving(true);
     try {
-      const res = await api(`/career/ai-writer/sessions/${id}/approve`, { method: "POST", body: { template } });
+      const res = await api(`/career/ai-writer/sessions/${id}/approve`, { method: "POST", body: { template: tpl } });
       qc.invalidateQueries({ queryKey: ["ai-writer-sessions"] });
       notify("Resume approved and saved. You can edit and download it now.", "success");
       navigate(`/career/resume/${res.resume_id}`);
@@ -246,7 +248,7 @@ export function AiWriterSession() {
               {sess.ready ? <Badge label="Ready to approve" color="success" /> : <Badge label="Answer the questions for a stronger resume" color="warning" />}
             </div>
             <div className="flex flex-wrap gap-2">
-              {STYLES.map((s) => <Chip key={s.key} label={s.name} selected={template === s.key} onClick={() => setTemplate(s.key)} data-testid={`aiw-style-${s.key}`} />)}
+              {STYLES.map((s) => <Chip key={s.key} label={s.name} selected={tpl === s.key} onClick={() => setTemplate(s.key)} data-testid={`aiw-style-${s.key}`} />)}
             </div>
             {placeholders.length ? (
               <p className="rounded-xl bg-amber-50 p-3 text-xs font-semibold text-amber-800" data-testid="aiw-placeholders">
@@ -256,7 +258,7 @@ export function AiWriterSession() {
             <Button full title={sess.resume_id ? "Approve & Update Saved Resume" : "Approve & Save Resume"} loading={approving} onClick={approve} data-testid="aiw-approve" />
             <p className="text-xs text-gray-500">After approving you can still edit every line and download it as PDF or Word.</p>
           </Card>
-          <div data-testid="aiw-preview"><ResumePaper personal={sess.personal} sections={sess.draft} template={template} /></div>
+          <div data-testid="aiw-preview"><ResumePaper personal={sess.personal} sections={sess.draft} template={tpl} /></div>
         </div>
       </div>
     </Page>

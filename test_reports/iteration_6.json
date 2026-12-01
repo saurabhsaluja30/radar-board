@@ -1,0 +1,37 @@
+{
+  "summary": "Tested the new AI Resume Writer and checked that the Quick Resume Builder still works, on both the server and the screens. Server: 11/11 pytest checks passed, using real AI calls. Screens: everything tested worked on desktop (1920) and mobile (390). This covered the two-card landing page, the unchanged quick builder (fresher template opens the editor), the paid-only block for free users, the admin toggle and Save, the consent screen, start (about 11s), follow-up questions, clicking a question to insert it, a follow-up message that updated the preview, the placeholder warning, approving with the Modern template, PDF download, re-approving the same resume, the past-conversations list, Continue, and Delete (the saved resume is kept). Two AI sessions were run in total.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/career/ai-writer/sessions", "issue": "The session record is saved before the AI call. If the AI call fails, an empty session is left behind. The list hides it (it filters on draft.0), but nothing ever deletes it."},
+      {"endpoint": "POST /api/career/ai-writer/sessions/{id}/approve", "issue": "Re-approving overwrites the linked resume's sections with the AI draft. Any manual edits made in the resume editor after the first approval are lost without warning. resume_type and target_role are also not updated."},
+      {"endpoint": "Lock (in-process _inflight set)", "issue": "The per-user lock only works inside a single worker process. With more than one uvicorn worker, two requests from the same user could run at once."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "/career/ai-writer past conversations (mobile 390px)", "issues": ["The session title is cut down to 'Acco…' because the Approved badge, Continue button and delete icon take up the row. Wrap the actions onto a second line on small screens."]},
+      {"screen": "/career/resume-builder/quick", "issues": ["The page header still says 'ATS Resume Builder' and has no link back to the two-card options page. This was intentional, since the builder was kept unchanged. The Career Tools hub card is also still titled 'ATS Resume Builder'."]},
+      {"screen": "AiWriterSession", "issues": ["The chosen template resets to Classic every time the session is reopened. It is not saved with the session or read back from the linked resume."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_ai_resume_writer.py", "/app/test_reports/pytest/ai_writer_results.xml"],
+  "action_items": [
+    "(Optional) Delete or roll back the empty session when the AI call fails in writer_start.",
+    "(Optional) Warn the user before re-approving overwrites editor changes, or only update the resume when the draft has changed since the last approval.",
+    "(Optional) Fix the truncated title in the mobile past-sessions card."
+  ],
+  "critical_code_review_comments": [
+    "writer_message uses writer_access (ai=False), so it does not check usage limits. This is intended: a session is counted once, and messages are allowed after the limit is reached (confirmed by test). The cap is MAX_WRITER_TURNS=40.",
+    "In writer_start, require_tool runs before the Lock is taken. Concurrent starts get a 409, so double-counting is limited."
+  ],
+  "updated_files": ["/app/backend/tests/test_ai_resume_writer.py"],
+  "success_rate": {"backend": "100% (11/11)", "frontend": "100% of tested flows"},
+  "seed_data_creation": "None kept. Temporary records were removed: 2 test resumes and 2 sessions for test@jobradar.com, 2 career_usage rows for test@jobradar.com created today, and the TEST user test_aiw_*@example.com. The ai_resume_writer free_access setting was restored to false (verified in the database).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "The admin password is in the ADMIN_PASSWORD process env var, not in backend/.env. Get an admin token with curl and set localStorage 'jobradar_token' to log in through the UI. test_ai_resume_writer.py turns free_access on for ai_resume_writer, then restores it, and deletes its own sessions and resumes. It does not clean up career_usage rows or the TEST_ user it registers, so remove those by hand. Free limit: 2 resume generations per 30 days.",
+  "rca of the issue": "No blocking issue found."
+}
