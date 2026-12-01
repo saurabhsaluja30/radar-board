@@ -90,3 +90,4 @@ credentials.json
 *.key
 .credentials
 backend/.local_storage/
+frontend/node_modules/.cache/default-development/0.pack

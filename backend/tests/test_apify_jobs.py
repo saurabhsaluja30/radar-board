@@ -479,14 +479,14 @@ class TestApifyFlow:
         row = self.db.job_sources.find_one({"source_id": "src_demand"})
         assert row["enabled"] and row["managed"] and row["source_type"] == "Candidate demand search"
         url = "https://www.linkedin.com/jobs/search?keywords=TEST_APIFY+Pilot&location=Testpur&f_TPR=r2592000"
-        assert url in row["actor_input"]["startUrls"]
+        assert {"url": url} in row["actor_input"]["startUrls"]
         assert requests.put(f"{api}/admin/sources/src_demand", headers=h, json={
             "name": "x", "url": "https://jobs.lever.co/x", "permission_status": "Approved"}).status_code == 400
         li = {**LINKEDIN_ITEM, "companyName": "TEST_APIFY Airways", "title": "TEST_APIFY Pilot",
               "jobUrl": "https://www.linkedin.com/jobs/view/4400000102", "location": "Testpur, India"}
         doc = self.run_and_import("src_demand", [li], 1)
         started = Fake.started[-1]
-        assert started["actor"] == "bebity~linkedin-jobs-scraper" and url in started["input"]["startUrls"]
+        assert started["actor"] == "bebity~linkedin-jobs-scraper" and {"url": url} in started["input"]["startUrls"]
         assert started["input"]["maxRowsPerUrl"] == 5 and started["input"]["enrichCompany"] is False
         assert "Secret Name" not in json.dumps(started["input"]) and "example.com" not in json.dumps(started["input"])
         assert doc["summary"]["created"] == 1

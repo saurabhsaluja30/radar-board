@@ -263,6 +263,16 @@ def _posted_code(days: int) -> str:
     return "r86400" if days <= 1 else "r604800" if days <= 7 else "r2592000"
 
 
+def url_items(urls) -> List[dict]:
+    """Apify Actors take start URLs as [{"url": ...}] (a plain list of strings is rejected as invalid input)."""
+    out = []
+    for u in urls or []:
+        u = u.get("url") if isinstance(u, dict) else u
+        if isinstance(u, str) and u.strip():
+            out.append({"url": u.strip()})
+    return out
+
+
 def linkedin_search_url(title: str, city: str, days: int = 7) -> str:
     """One exact LinkedIn search (title in one city), so pairs aren't crossed with every other title and city."""
     return "https://www.linkedin.com/jobs/search?" + urlencode({"keywords": title, "location": city, "f_TPR": _posted_code(days)})
@@ -404,6 +414,8 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
             for k in ("postedWithinDays", "maxAgeDays", "daysOld"):
                 if isinstance(out.get(k), (int, float)) and out[k] > MAX_POSTED_DAYS:
                     out[k] = MAX_POSTED_DAYS
+            if "startUrls" in out:
+                out["startUrls"] = url_items(out["startUrls"])
             return out
         if actor_id == LINKEDIN_ACTOR:
             # Source URLs: a LinkedIn company page narrows the title × location search to that company; a pasted
@@ -419,7 +431,7 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
             if srcs[0].get("experience_years") is not None:
                 out["experienceLevels"] = linkedin_levels(srcs[0]["experience_years"])
             if searches:
-                out.update(startUrls=searches, maxRowsPerUrl=max(1, limit // len(searches)))
+                out.update(startUrls=url_items(searches), maxRowsPerUrl=max(1, limit // len(searches)))
             return out
         if actor_id == "fantastic-jobs/career-site-job-listing-api":
             return {"organizationSearch": [x["name"] for x in srcs], "titleSearch": keywords, "locationSearch": locations,
@@ -679,7 +691,7 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
             return None
         pv = await demand_preview_data(s)
         pairs = pv["pairs"]
-        actor_in = {"startUrls": [linkedin_search_url(p["title"], p["city"], s["posted_within_days"]) for p in pairs],
+        actor_in = {"startUrls": url_items(linkedin_search_url(p["title"], p["city"], s["posted_within_days"]) for p in pairs),
                     "maxRowsPerUrl": pv["jobs_per_pair"], "companyProfile": False, "enrichCompany": False}
         await db.job_sources.update_one({"source_id": DEMAND_ID}, {"$set": {
             "name": "Candidate demand (automatic)", "url": "", "source_type": DEMAND_TYPE, "managed": True,
