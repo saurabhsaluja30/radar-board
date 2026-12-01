@@ -6,7 +6,7 @@ import { api, BACKEND_URL } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { Button, Card } from "@/components/kit";
 
-export const TOOL_KIND = { resume_builder: "resume_generation", resume_analyser: "resume_analysis", interview_coach: "interview_sessions" };
+export const TOOL_KIND = { resume_builder: "resume_generation", resume_analyser: "resume_analysis", interview_coach: "interview_sessions", ai_resume_writer: "resume_generation" };
 const KIND_LABEL = { resume_generation: "AI resume generations", resume_analysis: "resume analyses", interview_sessions: "interview sessions" };
 
 export function useCareerUsage() {

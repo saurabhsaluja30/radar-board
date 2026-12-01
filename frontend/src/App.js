@@ -17,6 +17,7 @@ import { Account, Dashboard, Membership, Plans, Profile, Receipt } from "@/pages
 import { About, Contact, FAQ, Legal } from "@/pages/Info";
 import { CareerHub, ResumeBuilder } from "@/pages/career/Builder";
 import ResumeEditor from "@/pages/career/ResumeEditor";
+import { AiWriterSession, AiWriterStart, ResumeOptions } from "@/pages/career/AiWriter";
 import Analyser from "@/pages/career/Analyser";
 import { CareerHistory, InterviewSession, InterviewSetup } from "@/pages/career/Interview";
 import { AdminDashboard, AdminShell } from "@/pages/admin/AdminShell";
@@ -82,7 +83,10 @@ export default function App() {
               <Route path="/contact" element={<Contact />} />
               <Route path="/legal/:type" element={<Legal />} />
               <Route path="/career" element={<CareerHub />} />
-              <Route path="/career/resume-builder" element={authed(<ResumeBuilder />)} />
+              <Route path="/career/resume-builder" element={authed(<ResumeOptions />)} />
+              <Route path="/career/resume-builder/quick" element={authed(<ResumeBuilder />)} />
+              <Route path="/career/ai-writer" element={authed(<AiWriterStart />)} />
+              <Route path="/career/ai-writer/:id" element={authed(<AiWriterSession />)} />
               <Route path="/career/resume/:id" element={authed(<ResumeEditor />)} />
               <Route path="/career/analyser" element={authed(<Analyser />)} />
               <Route path="/career/interview" element={authed(<InterviewSetup />)} />

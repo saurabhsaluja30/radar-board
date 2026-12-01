@@ -26,7 +26,7 @@ AI_PRICE = (3.0, 15.0)
 
 KINDS = ["resume_generation", "resume_analysis", "interview_sessions"]
 TOOL_KIND = {"resume_builder": "resume_generation", "resume_analyser": "resume_analysis",
-             "interview_coach": "interview_sessions"}
+             "interview_coach": "interview_sessions", "ai_resume_writer": "resume_generation"}
 TIERS = ["free", "monthly", "quarterly", "half_yearly", "annual"]
 
 DEFAULT_SETTINGS = {
@@ -35,6 +35,7 @@ DEFAULT_SETTINGS = {
         "resume_builder": {"enabled": True, "free_access": True},
         "resume_analyser": {"enabled": True, "free_access": True},
         "interview_coach": {"enabled": True, "free_access": True},
+        "ai_resume_writer": {"enabled": True, "free_access": False},
     },
     "limits": {
         "free": {"resume_generation": 2, "resume_analysis": 2, "interview_sessions": 1},
@@ -150,6 +151,22 @@ class ExtractReq(BaseModel):
     title: Optional[str] = None
 
 
+class WriterStartReq(BaseModel):
+    resume_type: str = "experienced"
+    target_role: Optional[str] = ""
+    personal: Personal
+    story: str
+
+
+class WriterMsgReq(BaseModel):
+    text: str
+
+
+class WriterFinalReq(BaseModel):
+    title: Optional[str] = None
+    template: Optional[str] = "classic"
+
+
 class TailorReq(BaseModel):
     jd_text: str
 
@@ -257,6 +274,8 @@ def build_router(db, get_current_user, require_admin, compute_membership, now_ut
         if not s:
             await db.career_settings.insert_one(dict(DEFAULT_SETTINGS))
             s = {k: v for k, v in DEFAULT_SETTINGS.items()}
+        for t, cfg in DEFAULT_SETTINGS["tools"].items():
+            s.setdefault("tools", {}).setdefault(t, dict(cfg))
         return s
 
     async def get_tier(user) -> str:
@@ -1111,6 +1130,7 @@ def build_router(db, get_current_user, require_admin, compute_membership, now_ut
         await db.interview_sessions.delete_many(uid)
         await db.download_tokens.delete_many(uid)
         await db.tailor_drafts.delete_many(uid)
+        await db.ai_writer_sessions.delete_many(uid)
         return {"success": True}
 
     # ------------------------------------------------------------------ saved searches
@@ -1140,6 +1160,129 @@ def build_router(db, get_current_user, require_admin, compute_membership, now_ut
         return {"success": True}
 
     # ------------------------------------------------------------------ admin
+    # ------------------------------------------------------------------ AI Resume Writer (separate workflow)
+    WRITER_SYSTEM = (
+        "You are JobRadar's AI Resume Writer: a friendly career coach and expert ATS resume writer for Indian and "
+        "international job markets. Candidates describe their work in simple, informal words (sometimes Hinglish "
+        "or with spelling mistakes). Turn what they say into polished resume content: a professional summary, "
+        "roles and responsibilities written as strong action-verb bullets, achievements, skills and education. "
+        "Ask short, specific follow-up questions (at most 3 per turn) to understand their actual work: tools, "
+        "team size, volumes handled, customers or clients, results, numbers, dates, education. Write achievements "
+        "only from facts the candidate gave; if a number or result is unknown, ask for it instead of inventing it. "
+        "If a must-have detail such as the company name is unknown, write it as a square-bracket placeholder like "
+        "[Company Name] and ask for it. When the candidate asks for a change, apply it to the draft and say what "
+        "you changed. Keep replies short, "
+        "warm and in simple English. " + NO_INVENT)
+    WRITER_FORMAT = (
+        'Return JSON: {"reply":"2-4 short sentences telling the candidate what you wrote or changed",'
+        '"questions":["up to 3 short follow-up questions; empty when nothing important is missing"],'
+        '"ready":true|false (true when the resume has enough real detail to be approved),'
+        f'"draft":{RESUME_SCHEMA}' '}. "draft" must always contain the FULL updated resume, not just changes.')
+    MAX_WRITER_TURNS = 40
+
+    def writer_prompt(sess: dict, latest: str) -> str:
+        convo = "\n".join(f"{m['role'].upper()}: {m['text']}" for m in sess.get("messages", [])[-30:])
+        return (f"RESUME TYPE: {sess['resume_type']}\nTARGET ROLE: {sess.get('target_role') or 'not specified'}\n"
+                f"CURRENT DRAFT (JSON): {json.dumps({'sections': sess.get('draft', [])}, ensure_ascii=False)}\n\n"
+                f"CONVERSATION SO FAR:\n{convo or '(none)'}\n\nCANDIDATE'S LATEST MESSAGE:\n{latest}\n\n{WRITER_FORMAT}")
+
+    async def writer_turn(user, sess: dict, text: str) -> dict:
+        data = await ai_json(user, "ai_resume_writer", WRITER_SYSTEM, writer_prompt(sess, text), 5000)
+        sections = norm_sections((data.get("draft") or {}).get("sections")) or sess.get("draft", [])
+        reply = _clean(data.get("reply"), 1500) or "I've updated your resume draft."
+        questions = [_clean(q, 300) for q in (data.get("questions") or []) if isinstance(q, str) and q.strip()][:3]
+        now = now_iso()
+        msgs = sess.get("messages", []) + [{"role": "candidate", "text": text, "at": now},
+                                           {"role": "ai", "text": reply, "questions": questions, "at": now}]
+        upd = {"messages": msgs, "draft": sections, "questions": questions, "ready": bool(data.get("ready")),
+               "updated_at": now}
+        await db.ai_writer_sessions.update_one({"session_id": sess["session_id"]}, {"$set": upd})
+        return {**sess, **upd}
+
+    async def writer_access(user):
+        snap = await require_tool(user, "ai_resume_writer", ai=False)
+        if not snap["ai_configured"]:
+            raise HTTPException(503, "AI provider is not configured on the server. Please contact support.")
+        if not snap["ai_consent"]:
+            raise HTTPException(428, "Please accept the AI processing consent to use Career Tools")
+
+    @r.post("/career/ai-writer/sessions")
+    async def writer_start(req: WriterStartReq, user=Depends(get_current_user)):
+        if req.resume_type not in ("fresher", "experienced"):
+            raise HTTPException(400, "Choose Fresher or Experienced")
+        if not req.personal.full_name.strip():
+            raise HTTPException(400, "Full name is required")
+        story = _clean(req.story, 6000)
+        if len(story) < 40:
+            raise HTTPException(400, "Tell us a little more about your work (at least a few sentences)")
+        # Each AI Resume Writer session uses one resume generation, shared with the Quick Resume Builder.
+        await require_tool(user, "ai_resume_writer")
+        with Lock(user, "ai_resume_writer"):
+            sess = {"session_id": f"aiw_{uuid.uuid4().hex[:12]}", "user_id": user["user_id"],
+                    "resume_type": req.resume_type, "target_role": _clean(req.target_role, 120),
+                    "personal": {k: _clean(v, 120) for k, v in req.personal.dict().items()},
+                    "messages": [], "draft": [], "questions": [], "ready": False, "status": "active",
+                    "resume_id": None, "created_at": now_iso(), "updated_at": now_iso()}
+            await db.ai_writer_sessions.insert_one(dict(sess))
+            sess = await writer_turn(user, sess, story)
+            await record_usage(user, "resume_generation", sess["session_id"])
+        return {"session": sess}
+
+    @r.get("/career/ai-writer/sessions")
+    async def writer_list(user=Depends(get_current_user)):
+        items = await db.ai_writer_sessions.find(
+            {"user_id": user["user_id"], "draft.0": {"$exists": True}},
+            {"_id": 0, "session_id": 1, "resume_type": 1, "target_role": 1, "status": 1, "resume_id": 1,
+             "created_at": 1, "updated_at": 1}).sort("updated_at", -1).to_list(50)
+        return {"sessions": items}
+
+    @r.get("/career/ai-writer/sessions/{session_id}")
+    async def writer_get(session_id: str, user=Depends(get_current_user)):
+        return {"session": await own("ai_writer_sessions", "session_id", session_id, user)}
+
+    @r.post("/career/ai-writer/sessions/{session_id}/message")
+    async def writer_message(session_id: str, req: WriterMsgReq, user=Depends(get_current_user)):
+        text = _clean(req.text, 3000)
+        if not text:
+            raise HTTPException(400, "Type a message first")
+        sess = await own("ai_writer_sessions", "session_id", session_id, user)
+        if sum(1 for m in sess.get("messages", []) if m["role"] == "candidate") >= MAX_WRITER_TURNS:
+            raise HTTPException(429, "This conversation has reached its limit. Approve your resume and edit it "
+                                     "in the resume editor, or start a new AI Resume Writer session.")
+        await writer_access(user)
+        with Lock(user, "ai_resume_writer"):
+            sess = await writer_turn(user, sess, text)
+        return {"session": sess}
+
+    @r.post("/career/ai-writer/sessions/{session_id}/approve")
+    async def writer_approve(session_id: str, req: WriterFinalReq, user=Depends(get_current_user)):
+        sess = await own("ai_writer_sessions", "session_id", session_id, user)
+        if not sess.get("draft"):
+            raise HTTPException(400, "There is no resume draft to approve yet")
+        template = req.template if req.template in TEMPLATES else "classic"
+        title = _clean(req.title, 100) or f"{sess.get('target_role') or sess['resume_type'].title()} Resume (AI Writer)"
+        existing = sess.get("resume_id") and await db.resumes.find_one(
+            {"resume_id": sess["resume_id"], "user_id": user["user_id"]}, {"_id": 0, "resume_id": 1})
+        if existing:
+            await db.resumes.update_one({"resume_id": sess["resume_id"]}, {"$set": {
+                "title": title, "sections": norm_sections(sess["draft"]), "template": template,
+                "personal": sess["personal"], "updated_at": now_iso()}})
+            resume_id = sess["resume_id"]
+        else:
+            doc = await save_resume(user, title, sess["resume_type"], sess["personal"], sess["draft"],
+                                    sess.get("target_role", ""), "ai_writer", template)
+            resume_id = doc["resume_id"]
+        await db.ai_writer_sessions.update_one({"session_id": session_id}, {"$set": {
+            "status": "approved", "resume_id": resume_id, "updated_at": now_iso()}})
+        return {"resume_id": resume_id}
+
+    @r.delete("/career/ai-writer/sessions/{session_id}")
+    async def writer_delete(session_id: str, user=Depends(get_current_user)):
+        res = await db.ai_writer_sessions.delete_one({"session_id": session_id, "user_id": user["user_id"]})
+        if not res.deleted_count:
+            raise HTTPException(404, "Not found")
+        return {"success": True}
+
     @r.get("/admin/career/settings")
     async def admin_get_settings(admin=Depends(require_admin)):
         return {"settings": await get_settings()}
