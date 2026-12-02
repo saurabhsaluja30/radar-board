@@ -1,0 +1,32 @@
+{
+  "summary": "Backend-only test of resume-based personal search (multi-title single Apify run) against a FAKE Apify (127.0.0.1:8099) and an isolated backend on port 8021 with DB apify_flow_test. Added test_personal_search_multi_title to TestApifyFlow. tests/test_apify_jobs.py: 22/22 passed (21 existing + 1 new), run twice, no flakiness. Real Apify never called; preview DB untouched; port-8021 backend killed and apify_flow_test dropped afterwards.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/me/job-search", "issue": "Delivered jobs are sorted only by delivered_at (personal_search.py ~line 195). All 5 jobs from one search share the same delivered_at, so the list order is whatever Mongo returns, not by match_score. The picked set is correct (top 5 by score), but the UI may show them unranked. Add a secondary sort on score (e.g. .sort([('delivered_at',-1),('score',-1)]))."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "verified": [
+    "search_terms: preferred titles first, then current_designation, then CV designations. Duplicates are removed ignoring case and extra spaces ('test_ps travel  consultant' dropped). Max 3 titles.",
+    "Apify input titles == ['TEST_PS Travel Consultant','TEST_PS Ticketing Executive','TEST_PS GDS Agent'], locations == ['Testapur'], rows == 10; hidden source max_items == 30",
+    "personal_searches doc stores terms == the input titles, plus the city",
+    "Fake run returned 8 items (3 matching, 5 unrelated). Free candidate got exactly 5 personal_results, including all 3 matching jobs (ranked by score_job). Status endpoint: done/5/5/limit 5",
+    "Imported jobs are status Draft and verification_status Pending Verification (not published)",
+    "A second candidate with the same titles in a different order/case, same city and same seniority -> mode 'shared', 5 delivered, no new Apify run",
+    "A candidate with one title -> titles == [title], rows == 10 (old behaviour)",
+    "Frontend Discovery.jsx idle text matches the requested copy (code check only; testing frontend was out of scope)"
+  ],
+  "test_report_links": ["/app/backend/tests/test_apify_jobs.py", "/app/test_reports/pytest/apify_iter8.xml"],
+  "action_items": ["Optional: sort personal results by score inside the same delivery so the UI shows them ranked"],
+  "critical_code_review_comments": [
+    "pair_key builds the key differently for one term (a lowercase string) and for many terms (a sorted list). This is consistent and tested, but searches for the same single title made before and after the change get different keys only if the same title is passed as a 1-item list vs a string. The test confirms these are equal.",
+    "Backend log has one 'apify finalize failed: Couldn't reach Apify' warning. It is a test artifact: the fake server shut down while a background finalize for a run left unfinished was still going. Not a product bug."
+  ],
+  "updated_files": ["/app/backend/tests/test_apify_jobs.py"],
+  "success_rate": {"backend": "100%", "frontend": "N/A (skipped as requested)"},
+  "seed_data_creation": "None in the preview DB. Test users test_ps_* were created only in apify_flow_test, which was dropped.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Run the flow tests with the port-8021 backend command from the review request (DB_NAME=apify_flow_test, fake Apify on 8099). Expected result is now 22 passed. Afterwards: pkill -f 'port 8021' and drop apify_flow_test."
+}

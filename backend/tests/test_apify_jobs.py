@@ -668,6 +668,54 @@ class TestApifyFlow:
         assert requests.get(f"{api}/admin/apify/overview", headers=self.h).json()["personal_today"]["runs"] >= 3
         self.settings(personal_search_enabled=False)
 
+    # Resume-based search: one Apify run with up to 3 titles from profile + CV, ranked, capped at 5 free jobs
+    def test_personal_search_multi_title(self):
+        api = self.api
+        self.settings(personal_search_enabled=True, personal_free_jobs=5, personal_paid_jobs=10, personal_daily_cap_usd=2,
+                      personal_db_threshold=10, personal_max_parallel=5, posted_within_days=7)
+        m_id, m = self.candidate("multi", "TEST_PS Travel Consultant", "Testapur")
+        self.db.users.update_one({"user_id": m_id}, {"$set": {
+            "current_designation": "TEST_PS Ticketing Executive",
+            "resume_profile": {"designations": ["TEST_PS GDS Agent", "test_ps travel  consultant"]}}})
+        before = len(Fake.started)
+        r = requests.post(f"{api}/me/job-search", headers=m)
+        assert r.status_code == 200 and r.json()["mode"] == "started", r.text
+        assert len(Fake.started) == before + 1
+        inp = Fake.started[-1]["input"]
+        assert inp["titles"] == ["TEST_PS Travel Consultant", "TEST_PS Ticketing Executive", "TEST_PS GDS Agent"], inp["titles"]
+        assert inp["locations"] == ["Testapur"] and inp["rows"] == 10, inp
+        ps = self.db.personal_searches.find_one({"waiters": m_id}, {"_id": 0})
+        assert ps["terms"] == inp["titles"] and ps["city"] == "Testapur"
+        src = self.db.job_sources.find_one({"keywords": "TEST_PS GDS Agent", "source_type": "Personal search"})
+        assert src["max_items"] == 30 and src["hidden"]
+        run = self.db.apify_runs.find({"trigger": "personal"}).sort("started_at", -1)[0]
+        # 3 strongly matching + 5 unrelated jobs: a free candidate gets the top 5 by score
+        items = self.ps_items(4600000500, 3, "TEST_PS Travel Consultant") + self.ps_items(4600000600, 5, "TEST_PS Crane Operator")
+        self.finish(run["run_id"], items)
+        st = requests.get(f"{api}/me/job-search", headers=m).json()
+        assert (st["status"], st["delivered_today"], len(st["jobs"]), st["limit"]) == ("done", 5, 5, 5), st
+        res = list(self.db.personal_results.find({"user_id": m_id}, {"_id": 0}))
+        assert len(res) == 5
+        all_ids = run_ids = self.db.personal_searches.find_one({"search_id": ps["search_id"]})["job_ids"]
+        assert len(all_ids) == 8, run_ids
+        picked = {x["job_id"] for x in res}
+        travel = [j["job_id"] for j in self.db.jobs.find({"job_id": {"$in": all_ids}, "title": {"$regex": "Travel Consultant"}})]
+        assert set(travel) <= picked, "best-matching jobs are always picked"
+        for j in self.db.jobs.find({"job_id": {"$in": list(picked)}}):
+            assert j["status"] == "Draft" and j["verification_status"] == "Pending Verification", j["status"]
+        # Same title set (any order / case) + city + seniority on the same day shares the run
+        s_id, s2 = self.candidate("multi2", "test_ps gds agent", "Testapur")
+        self.db.users.update_one({"user_id": s_id}, {"$set": {
+            "current_designation": "TEST_PS Travel Consultant", "resume_profile": {"designations": ["TEST_PS Ticketing Executive"]}}})
+        r2 = requests.post(f"{api}/me/job-search", headers=s2).json()
+        assert r2["mode"] == "shared" and r2["delivered_today"] == 5 and len(Fake.started) == before + 1, r2
+        # One title only: old behaviour
+        o_id, o = self.candidate("single", "TEST_PS Pilot", "Testapur")
+        assert requests.post(f"{api}/me/job-search", headers=o).json()["mode"] == "started"
+        inp = Fake.started[-1]["input"]
+        assert inp["titles"] == ["TEST_PS Pilot"] and inp["rows"] == 10
+        self.settings(personal_search_enabled=False)
+
     def test_cron_once_per_day(self):
         secret = os.environ.get("WEBHOOK_CRON_SECRET", "local-dev-cron-secret")
         assert requests.post(f"{self.api}/cron/apify-daily", headers={"Authorization": "Bearer wrong"}).status_code == 401

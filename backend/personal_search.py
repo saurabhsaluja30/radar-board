@@ -192,7 +192,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         if status == "running" and quota.get("started_at", "") < (t - STALE).isoformat():
             status = "free"  # stuck: the next click may start again
         m = await compute_membership(uid)
-        rows = await db.personal_results.find({"user_id": uid}, {"_id": 0}).sort("delivered_at", -1).to_list(30)
+        rows = await db.personal_results.find({"user_id": uid}, {"_id": 0}).sort([("delivered_at", -1), ("score", -1)]).to_list(30)
         jobs = {j["job_id"]: j for j in await db.jobs.find({"job_id": {"$in": [x["job_id"] for x in rows]}},
                                                           {"_id": 0, "admin_notes": 0, "verification_score": 0}).to_list(None)}
         search = await db.personal_searches.find_one({"search_id": quota.get("search_id")},
