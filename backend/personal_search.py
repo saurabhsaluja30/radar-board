@@ -3,8 +3,9 @@
 - Database first: when the candidate already has enough good matches among published jobs, no search runs.
 - One search a day per candidate (IST days). The claim is atomic, so repeated clicks, tabs or scripts can't start a
   second one; a search stuck for 10 minutes is released, and a failed or empty search gives the day back.
-- Each search is one title in one city at the candidate's seniority, rotating through their preferences day by day.
-  Candidates who want the same title, city and seniority on the same day share one Apify run.
+- Each search is one Apify run for up to MAX_TERMS job titles taken from the profile and the CV (preferred titles,
+  current designation, past designations), in one city at the candidate's seniority; cities rotate day by day.
+  Candidates who want the same titles, city and seniority on the same day share one Apify run.
 - Free candidates get up to `personal_free_jobs` new jobs, members up to `personal_paid_jobs`. Jobs a candidate has
   already been given don't count again. An admin-set daily spending cap pauses live searches for everyone.
 - Found jobs are imported like any Apify job (Draft, into the admin review queue) and shown to the candidate who
@@ -30,7 +31,8 @@ logger = logging.getLogger("jobradar.personal_search")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STALE = timedelta(minutes=10)
-ROWS = 10  # one shared search fetches enough for a member; free candidates get the top few
+ROWS = 10  # jobs fetched per search title; results are ranked against profile + CV and the top few are given out
+MAX_TERMS = 3
 
 
 # --------------------------------------------------------------------------- pure helpers
@@ -63,14 +65,26 @@ def _dedupe(xs: List[str]) -> List[str]:
     return out
 
 
+def search_terms(user: dict, titles: List[str]) -> List[str]:
+    """Up to MAX_TERMS search titles: preferred titles first, then the current designation, then CV designations."""
+    rp = user.get("resume_profile") or {}
+    return _dedupe(list(titles) + [user.get("current_designation") or ""] + list(rp.get("designations") or []))[:MAX_TERMS]
+
+
+def pick_city(cities: List[str], day: str) -> str:
+    return cities[date.fromisoformat(day).toordinal() % len(cities)]
+
+
 def pick_pair(titles: List[str], cities: List[str], day: str) -> Tuple[str, str]:
     """Rotate through every title × city, one per day."""
     pairs = [(t, c) for t in titles for c in cities]
     return pairs[date.fromisoformat(day).toordinal() % len(pairs)]
 
 
-def pair_key(title: str, city: str, levels: List[str]) -> str:
-    return hashlib.sha1(json.dumps([title.lower(), city.lower(), sorted(levels)]).encode()).hexdigest()[:20]
+def pair_key(title, city: str, levels: List[str]) -> str:
+    terms = [title] if isinstance(title, str) else list(title)
+    key = terms[0].lower() if len(terms) == 1 else sorted(t.lower() for t in terms)
+    return hashlib.sha1(json.dumps([key, city.lower(), sorted(levels)]).encode()).hexdigest()[:20]
 
 
 # --------------------------------------------------------------------------- router
@@ -213,7 +227,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                                 "Upload your CV first, so we can find jobs that match it." if not disc["has_resume"] else
                                 "Choose your preferred job locations first.")
         titles, _ = candidate_lists(user)
-        titles, cities = _dedupe(titles), candidate_locations(user)["cities"]
+        titles, cities = search_terms(user, titles), candidate_locations(user)["cities"]
         if not titles or not cities:  # "All India" with no city: search India as a whole
             cities = cities or ["India"]
         if not titles:
@@ -236,10 +250,11 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         try:
             if await spent_today(day) >= s["personal_daily_cap_usd"]:
                 raise HTTPException(429, "Live job search is paused for today. Try again tomorrow.")
-            title, city = pick_pair(titles, cities, day)
+            terms, city = titles, pick_city(cities, day)
+            title = ", ".join(terms)
             years = years_of(user.get("total_experience"))
             levels = linkedin_levels(int(years)) if years is not None else []
-            key = pair_key(title, city, levels)
+            key = pair_key(terms, city, levels)
             search = await db.personal_searches.find_one({"day": day, "pair_key": key}, {"_id": 0})
             fresh = search and (search["status"] == "done" or
                                 (search["status"] in ("starting", "running") and search.get("created_at", "") >= (t - STALE).isoformat()))
@@ -251,7 +266,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                 return {"mode": "shared", **await status_payload(user, s)}
 
             search_id = f"ps_{uuid.uuid4().hex[:12]}"
-            doc = {"search_id": search_id, "day": day, "pair_key": key, "title": title, "city": city, "levels": levels,
+            doc = {"search_id": search_id, "day": day, "pair_key": key, "title": title, "terms": terms, "city": city, "levels": levels,
                    "status": "starting", "waiters": [uid], "job_ids": [], "run_id": None, "created_at": t.isoformat()}
             if search:  # an earlier attempt today failed or got stuck: start over
                 await db.personal_searches.update_one({"search_id": search["search_id"]}, {"$set": doc})
@@ -269,15 +284,16 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             src_id = f"src_ps_{key[:12]}"
             src = {"source_id": src_id, "name": f"Personal: {title} · {city}"[:120], "url": "", "source_type": PERSONAL_TYPE,
                    "hidden": True, "permission_status": "Approved", "enabled": False, "frequency": "manual",
-                   "keywords": [title], "locations": [city], "filters": {}, "actor_id": LINKEDIN_ACTOR, "actor_input": None,
-                   "experience_years": int(years) if years is not None else None, "max_items": ROWS, "category": None}
+                   "keywords": terms, "locations": [city], "filters": {}, "actor_id": LINKEDIN_ACTOR, "actor_input": None,
+                   "experience_years": int(years) if years is not None else None, "max_items": ROWS * len(terms),
+                   "category": None}
             await db.job_sources.update_one({"source_id": src_id}, {"$set": src, "$setOnInsert": {
                 "date_added": now_iso(), "added_by": "system", "last_checked_at": None, "last_success_at": None,
                 "jobs_imported": 0, "failed_attempts": 0, "last_error": None}}, upsert=True)
             remaining = round(s["personal_daily_cap_usd"] - await spent_today(day), 2)
             try:
                 started = await apify_helpers["start_runs"]([src], "personal", None, parallel=True,
-                                                            cap_usd=max(0.01, min(0.05, remaining)))
+                                                            cap_usd=max(0.01, min(0.02 * len(terms), remaining)))
             except HTTPException as e:
                 await db.personal_searches.update_one({"search_id": search_id}, {"$set": {"status": "failed", "error": e.detail}})
                 waiters = (await db.personal_searches.find_one({"search_id": search_id}, {"waiters": 1}) or {}).get("waiters") or [uid]

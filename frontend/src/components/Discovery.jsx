@@ -302,7 +302,7 @@ export function FindJobs({ search, onChange, onShow }) {
         <p className="text-sm text-gray-500">
           {running ? `Searching${search.searching_for ? ` for ${search.searching_for.title} in ${search.searching_for.city}` : ""}… this usually takes a minute.`
             : done ? `Today's search found ${search.delivered_today} job${search.delivered_today === 1 ? "" : "s"} for you. Next search after ${reset}.`
-            : `We search for jobs matching your profile — up to ${search.limit} new jobs a day${search.is_member ? "" : " (members get more)"}. Resets at ${reset}.`}
+            : `We search using the job titles in your profile and CV, then rank results against your CV — up to ${search.limit} new jobs a day${search.is_member ? "" : " (members get more)"}. Resets at ${reset}.`}
         </p>
       </div>
       <div className="flex gap-2">

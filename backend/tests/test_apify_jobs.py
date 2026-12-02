@@ -166,6 +166,13 @@ def test_personal_search_helpers():
     assert pair_key("Data Analyst", "Pune", ["3", "4"]) == pair_key("data analyst", "PUNE", ["4", "3"])
     assert pair_key("Data Analyst", "Pune", ["3", "4"]) != pair_key("Data Analyst", "Pune", ["4"])
     assert (years_of("2-5 years"), years_of(4), years_of(None), years_of("fresher")) == (2.0, 4.0, None, None)
+    from personal_search import search_terms
+    u = {"current_designation": "travel consultant", "resume_profile": {"designations": ["Ticketing Executive", "GDS Agent"]}}
+    assert search_terms(u, ["Travel Consultant"]) == ["Travel Consultant", "Ticketing Executive", "GDS Agent"], \
+        "profile titles first, CV designations fill up to 3, duplicates dropped"
+    assert search_terms({}, ["A"]) == ["A"]
+    assert pair_key(["B", "A"], "Pune", []) == pair_key(["a", "b"], "pune", []), "same titles share one search"
+    assert pair_key(["A"], "Pune", []) == pair_key("A", "Pune", [])
 
 
 def test_jobs_older_than_30_days_are_too_old():
