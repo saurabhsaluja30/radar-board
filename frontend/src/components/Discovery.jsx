@@ -114,7 +114,11 @@ const readSeen = (uid) => {
   }
 };
 
-export function DiscoveryChecklist({ discovery, compact }) {
+const WELCOME_TITLE = "Welcome to JobRadar! Your account is ready.";
+const WELCOME_TEXT = "Complete your profile and upload your latest resume to unlock personalised job recommendations based on your skills, experience and preferred locations.";
+const WELCOME_DONE = "Your profile is complete! You're ready to discover opportunities matched to your experience and career preferences.";
+
+export function DiscoveryChecklist({ discovery, compact, welcome }) {
   const navigate = useNavigate();
   const { user } = useAuth();
   const [seen, setSeen] = useState(() => readSeen(user?.user_id));
@@ -140,7 +144,7 @@ export function DiscoveryChecklist({ discovery, compact }) {
       <Card className="space-y-3 border-emerald-200 bg-emerald-50/60" data-testid="discovery-checklist">
         <div className="flex items-start justify-between gap-3">
           <p className="flex items-start gap-2 font-bold text-emerald-800" data-testid="discovery-ready-msg">
-            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />{discovery.message}
+            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />{welcome ? WELCOME_DONE : discovery.message}
           </p>
           <button onClick={dismiss} className="text-emerald-700 hover:text-emerald-900" aria-label="Dismiss" data-testid="discovery-ready-dismiss"><X className="h-4 w-4" /></button>
         </div>
@@ -152,11 +156,11 @@ export function DiscoveryChecklist({ discovery, compact }) {
   return (
     <Card className="space-y-4" data-testid="discovery-checklist">
       <div className="flex items-center justify-between gap-4">
-        <p className="h-sec">Unlock personalised job discovery</p>
+        <p className="h-sec" data-testid="discovery-title">{welcome ? WELCOME_TITLE : "Unlock personalised job discovery"}</p>
         <b className="text-2xl text-brand" data-testid="discovery-pct">{discovery.completion}%</b>
       </div>
       <div className="h-2.5 overflow-hidden rounded-full bg-brand-soft"><div className="h-full rounded-full bg-brand" style={{ width: `${discovery.completion}%` }} /></div>
-      <p className="text-sm text-gray-600">{discovery.message}</p>
+      <p className="text-sm text-gray-600" data-testid="discovery-msg">{welcome ? WELCOME_TEXT : discovery.message}</p>
       <ul className={compact ? "flex flex-wrap gap-x-4 gap-y-1.5" : "space-y-2"} data-testid="discovery-steps">
         {steps.map((s) => (
           <li key={s.key} className={`flex items-center gap-2 text-sm ${s.done ? "text-emerald-700" : "text-gray-600"}`} data-testid={`discovery-step-${s.key}`}>

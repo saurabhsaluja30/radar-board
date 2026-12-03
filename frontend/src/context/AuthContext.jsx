@@ -4,6 +4,17 @@ import { api, getAuthToken, setAuthToken, setSignedOutHandler } from "@/lib/api"
 const Ctx = createContext({});
 export const useAuth = () => useContext(Ctx);
 const processed = new Set();
+const TERMS_KEY = "jr_google_terms";
+
+function takeGoogleTerms() {
+  try {
+    const t = JSON.parse(window.sessionStorage.getItem(TERMS_KEY) || "null");
+    window.sessionStorage.removeItem(TERMS_KEY);
+    return t;
+  } catch {
+    return null;
+  }
+}
 
 function extractSessionId(s) {
   const m = s && s.match(/[?#&]session_id=([^&#]+)/);
@@ -14,6 +25,7 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [membership, setMembership] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [pendingGoogle, setPendingGoogle] = useState(null);
 
   const clear = () => {
     setUser(null);
@@ -43,8 +55,13 @@ export function AuthProvider({ children }) {
         if (sid && !processed.has(sid)) {
           processed.add(sid);
           window.history.replaceState(null, "", window.location.pathname);
-          const res = await api("/auth/session", { method: "POST", body: { session_id: sid }, auth: false });
-          await setToken(res.token);
+          const terms = takeGoogleTerms();
+          const res = await api("/auth/session", {
+            method: "POST", auth: false,
+            body: { session_id: sid, accept_terms: !!terms, recruitment_comms: terms ? !!terms.comms : null },
+          });
+          if (res.needs_terms) setPendingGoogle({ token: res.pending_token, email: res.email, name: res.name });
+          else await setToken(res.token);
           return;
         }
         if (getAuthToken()) await refresh();
@@ -77,8 +94,22 @@ export function AuthProvider({ children }) {
     login: (email, password) => post("/auth/login", { email, password }),
     adminLogin: (email, password) => post("/auth/admin/login", { email, password }),
     register: (payload) => post("/auth/register", payload),
-    googleLogin: () => {
-      const redirect = window.location.origin + "/";
+    registerQuick: (payload) => post("/auth/register-quick", payload),
+    requestCode: (email) => api("/auth/login-code/request", { method: "POST", body: { email }, auth: false }),
+    verifyCode: (email, code) => post("/auth/login-code/verify", { email, code }),
+    pendingGoogle,
+    cancelGoogle: () => setPendingGoogle(null),
+    completeGoogle: async (recruitment_comms) => {
+      await post("/auth/session/complete", { pending_token: pendingGoogle.token, accept_terms: true, recruitment_comms });
+      setPendingGoogle(null);
+    },
+    googleLogin: (opts) => {
+      if (opts?.accepted) {
+        try {
+          window.sessionStorage.setItem(TERMS_KEY, JSON.stringify({ comms: !!opts.comms }));
+        } catch {}
+      }
+      const redirect = window.location.origin + (opts?.next || "/");
       window.location.href = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirect)}`;
     },
     logout: async () => {
@@ -87,7 +118,7 @@ export function AuthProvider({ children }) {
       } catch {}
       clear();
     },
-  }), [user, membership, loading, refresh, setToken, post]);
+  }), [user, membership, loading, refresh, setToken, post, pendingGoogle]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

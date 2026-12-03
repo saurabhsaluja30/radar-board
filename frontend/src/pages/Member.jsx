@@ -435,10 +435,10 @@ function DashboardDiscovery() {
   const discovery = useDiscovery();
   const searchQ = useJobSearch();
   if (!discovery) return <ProfileCompletion compact />;
-  if (!discovery.ready) return <DiscoveryChecklist discovery={discovery} compact />;
+  if (!discovery.ready) return <DiscoveryChecklist discovery={discovery} compact welcome />;
   return (
     <div className="space-y-4" data-testid="dashboard-discovery">
-      <DiscoveryChecklist discovery={discovery} compact />
+      <DiscoveryChecklist discovery={discovery} compact welcome />
       <FindJobs search={searchQ.data} onChange={() => searchQ.refetch()} onShow={() => navigate("/matches")} />
     </div>
   );
@@ -577,7 +577,8 @@ export function Profile() {
           <Button title="Save Changes" loading={busy === "save"} onClick={save} data-testid="profile-save" />
         </Card>
         {user.role === "candidate" ? <div className="space-y-6 lg:col-span-2"><ProfileCompletion /><ResumeCard /><SmartProfileForm key={user.updated_at} /></div> : null}
-        {user.auth_provider === "password" ? (
+        {user.role === "candidate" && user.auth_provider !== "password" && !user.has_password ? <SetPasswordCard /> : null}
+        {user.auth_provider === "password" || user.has_password ? (
           <Card className="h-fit space-y-4">
             <h3 className="h-sec">Change Password</h3>
             <Input label="Current Password" type="password" value={pw.current_password} onChange={(e) => setPw((p) => ({ ...p, current_password: e.target.value }))} data-testid="pw-current" />
@@ -590,4 +591,29 @@ export function Profile() {
   );
 }
 
-
+function SetPasswordCard() {
+  const { refresh } = useAuth();
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api("/auth/set-password", { method: "POST", body: { new_password: pw } });
+      setPw("");
+      notify("Password set. You can now log in with it or with an email code.", "success");
+      await refresh();
+    } catch (e) {
+      notify(e.message || "Failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card className="h-fit space-y-4" data-testid="set-password-card">
+      <h3 className="h-sec">Set a password (optional)</h3>
+      <p className="muted text-sm">You log in with a code we email you. Add a password if you'd also like to log in with one.</p>
+      <Input label="New Password" type="password" placeholder="Min 8 characters, letters and numbers" value={pw} onChange={(e) => setPw(e.target.value)} data-testid="setpw-new" />
+      <Button full variant="outline" title="Set Password" loading={busy} disabled={!pw} onClick={save} data-testid="setpw-submit" />
+    </Card>
+  );
+}

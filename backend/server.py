@@ -24,6 +24,7 @@ from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 import ratelimit as _rl
 
@@ -298,6 +299,9 @@ DISCLAIMER = ("JobRadar by Evolveminds provides curated job information for disc
 # ---------------------------------------------------------------------------
 # Auth dependencies
 # ---------------------------------------------------------------------------
+USER_SAFE = {"_id": 0, "password": 0, "reset_token_hash": 0, "login_code_hash": 0}
+
+
 async def get_current_user(authorization: Optional[str] = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -310,7 +314,7 @@ async def get_current_user(authorization: Optional[str] = Header(None)):
     exp = parse_dt(session.get("expires_at"))
     if exp and exp < now_utc():
         raise HTTPException(status_code=401, detail="Session expired")
-    user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0, "password": 0})
+    user = await db.users.find_one({"user_id": session["user_id"]}, USER_SAFE)
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     if user.get("suspended"):
@@ -483,8 +487,36 @@ class LoginReq(BaseModel):
     password: str
 
 
+class QuickRegisterReq(BaseModel):
+    full_name: str
+    email: EmailStr
+    accept_terms: bool = False
+    recruitment_comms: bool = False
+
+
+class CodeRequestReq(BaseModel):
+    email: EmailStr
+
+
+class CodeVerifyReq(BaseModel):
+    email: EmailStr
+    code: str
+
+
+class GoogleCompleteReq(BaseModel):
+    pending_token: str
+    accept_terms: bool = False
+    recruitment_comms: bool = False
+
+
+class SetPwReq(BaseModel):
+    new_password: str
+
+
 class SessionReq(BaseModel):
     session_id: str
+    accept_terms: bool = False
+    recruitment_comms: Optional[bool] = None
 
 
 class ForgotReq(BaseModel):
@@ -630,6 +662,166 @@ def _hash_reset_code(code: str) -> str:
     return hashlib.sha256(code.strip().upper().encode()).hexdigest()
 
 
+TERMS_VERSION = "2026-12"
+PRIVACY_VERSION = "2026-12"
+LOGIN_CODE_MINUTES = 10
+LOGIN_CODE_MAX_ATTEMPTS = 5
+PENDING_SIGNUP_MINUTES = 15
+
+
+async def _record_terms(user_id: str, method: str, recruitment_comms: Optional[bool]) -> None:
+    """Terms/Privacy acceptance and the separate, optional recruitment-communications choice, kept as consent records."""
+    at = now_iso()
+    fields = {"consent": True, "terms_accepted_at": at, "terms_version": TERMS_VERSION, "privacy_version": PRIVACY_VERSION}
+    if recruitment_comms is not None:
+        fields["recruitment_comms_consent"] = bool(recruitment_comms)
+    await db.users.update_one({"user_id": user_id}, {"$set": fields})
+    recs = [{"type": "terms_privacy", "granted": True, "terms_version": TERMS_VERSION, "privacy_version": PRIVACY_VERSION}]
+    if recruitment_comms is not None:
+        recs.append({"type": "recruitment_communications", "granted": bool(recruitment_comms)})
+    await db.consent_records.insert_many([{**r, "consent_id": f"cs_{uuid.uuid4().hex[:12]}", "user_id": user_id,
+                                           "source": f"registration:{method}", "at": at} for r in recs])
+
+
+def _welcome_html(first_name: str, offer: str) -> str:
+    site = (os.environ.get("SITE_URL") or "").rstrip("/")
+    p = lambda t: f'<p style="color:#374151;font-size:15px;line-height:1.55">{t}</p>'  # noqa: E731
+    tools = [("Resume–JD Matching", "Upload your resume and paste any job description to understand how well your resume matches the role and get suggestions for improvement."),
+             ("AI Resume Builder", "Create a professional, ATS-friendly resume with AI assistance."),
+             ("AI Resume Analyser", "Get insights into your resume and identify areas for improvement."),
+             ("AI Interview Coach", "Prepare for interviews with AI-powered practice and feedback."),
+             ("Job Search &amp; Discovery", "Explore published job opportunities and discover relevant openings.")]
+    items = "".join(f'<p style="color:#374151;font-size:15px;margin:0 0 10px"><strong>{i}. {t}</strong><br>{d}</p>'
+                    for i, (t, d) in enumerate(tools, 1))
+    offer_note = p(_welcome_line(offer)) if offer in ("granted", "waitlisted") else ""
+    return _wrap_email("Welcome to JobRadar!", (
+        p(f"Hi {escape(first_name)},") + p("Welcome to JobRadar by EvolveMinds! 🎉") + p("We're glad to have you onboard.")
+        + p("JobRadar is designed to make your career journey smarter with AI-powered tools.")
+        + p("<strong>Here's what you can explore:</strong>") + items + offer_note
+        + '<h2 style="color:#4C1D95;font-size:17px;margin:20px 0 8px">One Important Step!</h2>'
+        + p("To get the best experience from JobRadar, please complete your candidate profile and upload your latest resume.")
+        + p("A complete profile helps JobRadar understand your skills, experience and preferences so it can provide more relevant job recommendations.")
+        + f'<p style="margin:18px 0"><a href="{site}/profile" style="background:#6D28D9;color:#FFFFFF;padding:12px 22px;'
+          'border-radius:10px;text-decoration:none;font-weight:700;font-size:15px">Complete My Profile</a></p>'
+        + p(f'You can log in anytime at:<br><a href="{site}" style="color:#6D28D9">{escape(site)}</a>')
+        + p("We're also looking forward to staying connected with you through EvolveMinds for suitable future career opportunities.")
+        + p("Wishing you success in your career journey!") + p("Team JobRadar<br>By EvolveMinds 💜")))
+
+
+async def _send_welcome(user_id: str, offer: str) -> None:
+    """One welcome email per account: the first caller claims welcome_sent_at, so repeats are skipped."""
+    u = await db.users.find_one_and_update({"user_id": user_id, "welcome_sent_at": {"$exists": False}},
+                                           {"$set": {"welcome_sent_at": now_iso()}})
+    if not u:
+        return
+    first = ((u.get("full_name") or "").strip().split(" ") or [""])[0] or "there"
+    _bg(send_and_log_email(candidate_id=user_id, to=u["email"], email_type="welcome",
+                           subject="Welcome to JobRadar – Let's Make Your Job Search Smarter!",
+                           html=_welcome_html(first, offer)))
+
+
+def _clean_name(name: str) -> str:
+    n = " ".join((name or "").replace("<", " ").replace(">", " ").split())[:80]
+    if len(n) < 2:
+        raise HTTPException(status_code=400, detail="Please enter your full name")
+    return n
+
+
+async def _create_candidate(email: str, full_name: str, provider: str, picture: Optional[str] = None) -> str:
+    user_id = f"user_{uuid.uuid4().hex[:12]}"
+    try:
+        await db.users.insert_one({
+            "user_id": user_id, "email": email, "full_name": full_name, "mobile": None, "password": None,
+            "role": "candidate", "auth_provider": provider, "picture": picture, "preferred_function": None,
+            "preferred_location": None, "preferred_experience": None, "consent": True, "talent_db_consent": False,
+            "suspended": False, "created_at": now_iso(), "updated_at": now_iso(), "status": "active"})
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="An account with this email already exists. Please log in.")
+    return user_id
+
+
+async def _after_signup(user_id: str, method: str, recruitment_comms: Optional[bool]) -> None:
+    await _record_terms(user_id, method, recruitment_comms)
+    await _resume_helpers["set_completion"](user_id)
+    await _sm_helpers["candidate_changed"](user_id, "registered")
+    await _send_welcome(user_id, await _apply_launch_offer(user_id))
+
+
+@api.post("/auth/register-quick", dependencies=[Depends(_rl.limit("register", 30, 3600))])
+async def register_quick(req: QuickRegisterReq):
+    """Register with just name + email; no password, OTP or verification step. Later logins use an emailed code."""
+    if not req.accept_terms:
+        raise HTTPException(status_code=400, detail="You must accept the Terms of Use and Privacy Policy")
+    email = req.email.lower().strip()
+    name = _clean_name(req.full_name)
+    if await db.users.find_one({"email": email}, {"_id": 1}):
+        raise HTTPException(status_code=400, detail="An account with this email already exists. Please log in.")
+    user_id = await _create_candidate(email, name, "email")
+    await _after_signup(user_id, "email", req.recruitment_comms)
+    token = await create_session(user_id)
+    user = await db.users.find_one({"user_id": user_id}, USER_SAFE)
+    return {"token": token, "user": user}
+
+
+@api.post("/auth/login-code/request", dependencies=[Depends(_rl.limit("login_code", 10, 900))])
+async def login_code_request(req: CodeRequestReq):
+    email = req.email.lower().strip()
+    _rl.check(f"login_code:email:{email}", 5, 3600)
+    user = await db.users.find_one({"email": email})
+    if user and user.get("role") == "candidate" and not user.get("suspended"):
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        await db.users.update_one({"user_id": user["user_id"]}, {"$set": {
+            "login_code_hash": _hash_reset_code(code), "login_code_attempts": 0,
+            "login_code_expires": (now_utc() + timedelta(minutes=LOGIN_CODE_MINUTES)).isoformat()}})
+        inner = (f'<p style="color:#374151;font-size:15px">Hi {escape(user.get("full_name") or "there")},</p>'
+                 f'<p style="color:#374151;font-size:15px">Use this code to log in to JobRadar. It expires in {LOGIN_CODE_MINUTES} minutes.</p>'
+                 f'<p style="font-size:28px;font-weight:700;color:#6D28D9;letter-spacing:6px">{code}</p>'
+                 '<p style="color:#6B7280;font-size:13px">If you did not try to log in, you can ignore this email.</p>')
+        await send_and_log_email(candidate_id=user["user_id"], to=email, email_type="login_code",
+                                 subject="Your JobRadar login code", html=_wrap_email("Your login code", inner))
+    return {"success": True, "message": "If an account exists for this email, a login code has been sent."}
+
+
+@api.post("/auth/login-code/verify", dependencies=[Depends(_rl.limit("login_code_verify", 20, 900))])
+async def login_code_verify(req: CodeVerifyReq):
+    email = req.email.lower().strip()
+    user = await db.users.find_one({"email": email})
+    stored = (user or {}).get("login_code_hash")
+    bad = HTTPException(status_code=400, detail="Invalid or expired code")
+    if not user or not stored or user.get("role") != "candidate":
+        raise bad
+    exp = parse_dt(user.get("login_code_expires"))
+    if not exp or exp < now_utc():
+        raise HTTPException(status_code=400, detail="This code has expired. Please request a new one.")
+    if not hmac.compare_digest(stored, _hash_reset_code((req.code or "").replace(" ", ""))):
+        res = await db.users.find_one_and_update({"user_id": user["user_id"]}, {"$inc": {"login_code_attempts": 1}},
+                                                 return_document=ReturnDocument.AFTER)
+        if (res or {}).get("login_code_attempts", 0) >= LOGIN_CODE_MAX_ATTEMPTS:
+            await db.users.update_one({"user_id": user["user_id"]}, {"$unset": {
+                "login_code_hash": "", "login_code_expires": "", "login_code_attempts": ""}})
+            raise HTTPException(status_code=400, detail="Too many wrong codes. Please request a new code.")
+        raise bad
+    if user.get("suspended"):
+        raise HTTPException(status_code=403, detail="Your account has been suspended")
+    await db.users.update_one({"user_id": user["user_id"]}, {"$unset": {
+        "login_code_hash": "", "login_code_expires": "", "login_code_attempts": ""}})
+    token = await create_session(user["user_id"])
+    safe = await db.users.find_one({"user_id": user["user_id"]}, USER_SAFE)
+    return {"token": token, "user": safe}
+
+
+@api.post("/auth/set-password")
+async def set_password(req: SetPwReq, user=Depends(get_current_user)):
+    """Optional: a candidate who signed up without a password can add one."""
+    full = await db.users.find_one({"user_id": user["user_id"]})
+    if full.get("password"):
+        raise HTTPException(status_code=400, detail="You already have a password. Use Change Password instead.")
+    _check_password_strength(req.new_password)
+    await db.users.update_one({"user_id": user["user_id"]},
+                              {"$set": {"password": hash_pw(req.new_password), "has_password": True, "updated_at": now_iso()}})
+    return {"success": True}
+
+
 @api.post("/auth/register", dependencies=[Depends(_rl.limit("register", 30, 3600))])
 async def register(req: RegisterReq):
     if req.password != req.confirm_password:
@@ -679,13 +871,10 @@ async def register(req: RegisterReq):
                                              "source": "registration", "at": now_iso()})
     await _resume_helpers["set_completion"](user_id)
     await _sm_helpers["candidate_changed"](user_id, "registered")
-    offer = await _apply_launch_offer(user_id)
+    await _record_terms(user_id, "password", None)
+    await _send_welcome(user_id, await _apply_launch_offer(user_id))
     token = await create_session(user_id)
-    inner = (f'<p style="color:#374151;font-size:15px">Hi {escape(req.full_name)},</p>'
-             f'<p style="color:#374151;font-size:15px">Welcome to JobRadar by Evolveminds! {_welcome_line(offer)}</p>')
-    _bg(send_and_log_email(candidate_id=user_id, to=req.email.lower(), email_type="welcome",
-                           subject="Welcome to JobRadar by Evolveminds", html=_wrap_email("Welcome aboard!", inner)))
-    user = await db.users.find_one({"user_id": user_id}, {"_id": 0, "password": 0})
+    user = await db.users.find_one({"user_id": user_id}, USER_SAFE)
     return {"token": token, "user": user}
 
 
@@ -698,7 +887,7 @@ async def login(req: LoginReq):
     if user.get("suspended"):
         raise HTTPException(status_code=403, detail="Your account has been suspended")
     token = await create_session(user["user_id"])
-    safe = {k: v for k, v in user.items() if k not in ("_id", "password")}
+    safe = {k: v for k, v in user.items() if k not in USER_SAFE}
     return {"token": token, "user": safe}
 
 
@@ -709,7 +898,7 @@ async def admin_login(req: LoginReq):
     if not user or not check_pw(req.password, user.get("password", "")):
         raise HTTPException(status_code=401, detail="Invalid admin credentials")
     token = await create_session(user["user_id"])
-    safe = {k: v for k, v in user.items() if k not in ("_id", "password")}
+    safe = {k: v for k, v in user.items() if k not in USER_SAFE}
     return {"token": token, "user": safe}
 
 
@@ -737,23 +926,44 @@ async def google_session(req: SessionReq):
         user_id = existing["user_id"]
         await db.users.update_one({"user_id": user_id}, {"$set": {
             "picture": data.get("picture"), "updated_at": now_iso()}})
+    elif not req.accept_terms:
+        # New Google user who hasn't accepted the Terms yet: hold the verified identity briefly, create nothing.
+        pending = secrets.token_urlsafe(24)
+        await db.pending_signups.insert_one({
+            "token_hash": hashlib.sha256(pending.encode()).hexdigest(), "email": email, "name": data.get("name"),
+            "picture": data.get("picture"), "created_at": now_iso(),
+            "expires_at": now_utc() + timedelta(minutes=PENDING_SIGNUP_MINUTES)})
+        return {"needs_terms": True, "pending_token": pending, "email": email, "name": data.get("name")}
     else:
-        user_id = f"user_{uuid.uuid4().hex[:12]}"
-        await db.users.insert_one({
-            "user_id": user_id, "email": email, "full_name": data.get("name"),
-            "mobile": None, "password": None, "role": "candidate", "auth_provider": "google",
-            "picture": data.get("picture"), "preferred_function": None, "preferred_location": None,
-            "preferred_experience": None, "consent": True, "suspended": False,
-            "created_at": now_iso(), "updated_at": now_iso(), "status": "active",
-        })
-        offer = await _apply_launch_offer(user_id)
-        inner = (f'<p style="color:#374151;font-size:15px">Hi {escape(data.get("name") or "there")},</p>'
-                 f'<p style="color:#374151;font-size:15px">Welcome to JobRadar by Evolveminds! {_welcome_line(offer)}</p>')
-        _bg(send_and_log_email(candidate_id=user_id, to=email, email_type="welcome",
-                               subject="Welcome to JobRadar by Evolveminds",
-                               html=_wrap_email("Welcome aboard!", inner)))
+        user_id = await _create_candidate(email, _clean_name(data.get("name") or email.split("@")[0]), "google",
+                                          data.get("picture"))
+        await _after_signup(user_id, "google", req.recruitment_comms)
     token = await create_session(user_id)
-    user = await db.users.find_one({"user_id": user_id}, {"_id": 0, "password": 0})
+    user = await db.users.find_one({"user_id": user_id}, USER_SAFE)
+    return {"session_token": token, "token": token, "user": user}
+
+
+@api.post("/auth/session/complete", dependencies=[Depends(_rl.limit("google_session", 20, 300))])
+async def google_session_complete(req: GoogleCompleteReq):
+    if not req.accept_terms:
+        raise HTTPException(status_code=400, detail="You must accept the Terms of Use and Privacy Policy")
+    p = await db.pending_signups.find_one_and_delete({"token_hash": hashlib.sha256(req.pending_token.encode()).hexdigest()})
+    exp = (p or {}).get("expires_at")
+    if exp is not None and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if not p or not exp or exp < now_utc():
+        raise HTTPException(status_code=400, detail="Your Google sign-in expired. Please continue with Google again.")
+    existing = await db.users.find_one({"email": p["email"]})
+    if existing:
+        if existing.get("role") == "admin" or existing.get("suspended"):
+            raise HTTPException(status_code=403, detail="This account can't sign in here")
+        user_id = existing["user_id"]
+    else:
+        user_id = await _create_candidate(p["email"], _clean_name(p.get("name") or p["email"].split("@")[0]), "google",
+                                          p.get("picture"))
+        await _after_signup(user_id, "google", req.recruitment_comms)
+    token = await create_session(user_id)
+    user = await db.users.find_one({"user_id": user_id}, USER_SAFE)
     return {"session_token": token, "token": token, "user": user}
 
 
@@ -775,7 +985,7 @@ async def logout(authorization: Optional[str] = Header(None)):
 async def forgot_password(req: ForgotReq):
     _rl.check(f"forgot:email:{req.email.lower()}", 3, 3600)
     user = await db.users.find_one({"email": req.email.lower()})
-    if user and user.get("auth_provider") == "password":
+    if user and user.get("password"):
         token = "".join(secrets.choice(RESET_CODE_ALPHABET) for _ in range(8))
         # Only a hash is stored, so a database leak does not expose live reset codes.
         await db.users.update_one({"user_id": user["user_id"]}, {
@@ -869,7 +1079,7 @@ async def update_profile(req: ProfileReq, user=Depends(get_current_user)):
     await _resume_helpers["set_completion"](user["user_id"])
     if user.get("role") == "candidate":
         await _sm_helpers["candidate_changed"](user["user_id"], "profile updated")
-    updated = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0, "password": 0})
+    updated = await db.users.find_one({"user_id": user["user_id"]}, USER_SAFE)
     return {"user": updated}
 
 
@@ -1575,7 +1785,7 @@ async def admin_candidates(admin=Depends(require_admin), q: Optional[str] = None
                               {"current_designation": rx}, {"preferred_designation": rx}, {"industry": rx}]})
     if conds:
         query["$and"] = conds
-    users = await db.users.find(query, {"_id": 0, "password": 0}).sort("created_at", -1).to_list(1000)
+    users = await db.users.find(query, USER_SAFE).sort("created_at", -1).to_list(1000)
     ms = await compute_memberships([u["user_id"] for u in users])
     out = []
     for u in users:
@@ -1587,7 +1797,7 @@ async def admin_candidates(admin=Depends(require_admin), q: Optional[str] = None
 
 @api.get("/admin/candidates/{candidate_id}")
 async def admin_candidate_detail(candidate_id: str, admin=Depends(require_admin)):
-    u = await db.users.find_one({"user_id": candidate_id}, {"_id": 0, "password": 0})
+    u = await db.users.find_one({"user_id": candidate_id}, USER_SAFE)
     if not u:
         raise HTTPException(status_code=404, detail="Candidate not found")
     m = await compute_membership(candidate_id)
@@ -2098,6 +2308,8 @@ def _index_specs() -> list:
     return [
         ("users", "email", {"unique": True}),
         ("users", "user_id", {"unique": True}),
+        ("pending_signups", "token_hash", {"unique": True}),
+        ("pending_signups", "expires_at", {"expireAfterSeconds": 0}),
         ("user_sessions", "session_token", {"unique": True}),
         ("jobs", "job_id", {"unique": True}),
         ("job_tracker", [("candidate_id", 1), ("job_id", 1)], {"unique": True}),
@@ -2183,7 +2395,7 @@ async def _startup_rest():
     # One-time backfill so the talent database can filter on profile completion with an index.
     from smartmatch import profile_status as _profile_status
     # Completion is measured on the essentials since v2 (REQUIRED_FIELDS); recompute once for everyone.
-    async for u in db.users.find({"role": "candidate", "profile_completion_v": {"$ne": 2}}, {"_id": 0, "password": 0}):
+    async for u in db.users.find({"role": "candidate", "profile_completion_v": {"$ne": 2}}, USER_SAFE):
         await db.users.update_one({"user_id": u["user_id"]}, {"$set": {"profile_completion": _profile_status(u)["completion"],
                                                                       "profile_completion_v": 2}})
     await db.jobs.update_many({"verification_status": {"$exists": False}}, {"$set": {"verification_status": "Verified"}})

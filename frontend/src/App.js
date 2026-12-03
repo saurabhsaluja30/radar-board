@@ -12,7 +12,7 @@ import Saved from "@/pages/Saved";
 import Tracker from "@/pages/Tracker";
 import Matches from "@/pages/Matches";
 import { AlertManager, SmartMatchAlerts, SmartMatchAnalytics, SmartMatchCandidate, SmartMatchCandidates, SmartMatchHome, SmartMatchJob, SmartMatchReview } from "@/pages/admin/AdminSmartMatch";
-import { Forgot, Login, Register } from "@/pages/Auth";
+import { Forgot, GoogleTermsGate, Login, Register } from "@/pages/Auth";
 import { Account, Dashboard, Membership, Plans, Profile, Receipt } from "@/pages/Member";
 import { About, Contact, FAQ, Legal } from "@/pages/Info";
 import { CareerHub, ResumeBuilder } from "@/pages/career/Builder";
@@ -124,6 +124,7 @@ export default function App() {
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
+          <GoogleTermsGate />
         </BrowserRouter>
         <Toaster position="top-right" richColors />
       </AuthProvider>
