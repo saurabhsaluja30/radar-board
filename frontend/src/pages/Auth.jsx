@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { CheckSquare, Square } from "lucide-react";
 import { api } from "@/lib/api";
@@ -30,6 +30,7 @@ const TermsText = () => (
   <>I accept the <a href="/legal/terms" target="_blank" rel="noreferrer" className="font-bold text-brand">Terms of Use</a> and{" "}
     <a href="/legal/privacy" target="_blank" rel="noreferrer" className="font-bold text-brand">Privacy Policy</a>. *</>
 );
+const MOBILE_OK = (m) => /^[\d\s+()-]+$/.test(m.trim()) && m.replace(/\D/g, "").length >= 10 && m.replace(/\D/g, "").length <= 15;
 const COMMS_TEXT = "Optional: EvolveMinds may contact me about suitable future career opportunities. I can change this any time.";
 
 // New Google users accept the Terms here before their account is created.
@@ -38,13 +39,18 @@ export function GoogleTermsGate() {
   const { pendingGoogle, completeGoogle, cancelGoogle } = useAuth();
   const [terms, setTerms] = useState(false);
   const [comms, setComms] = useState(false);
+  const [mobile, setMobile] = useState("");
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (pendingGoogle) { setTerms(!!pendingGoogle.accepted); setComms(!!pendingGoogle.comms); setMobile(""); }
+  }, [pendingGoogle]);
   if (!pendingGoogle) return null;
   const go = async () => {
+    if (!MOBILE_OK(mobile)) return notify("Please enter a valid mobile number", "error");
     if (!terms) return notify("Please accept the Terms of Use and Privacy Policy", "error");
     setBusy(true);
     try {
-      await completeGoogle(comms);
+      await completeGoogle(comms, mobile.trim());
       notify("Welcome to JobRadar! Your account is ready.", "success");
       navigate("/dashboard");
     } catch (e) {
@@ -61,6 +67,7 @@ export function GoogleTermsGate() {
           <h2 className="text-xl font-extrabold">One last step</h2>
           <p className="muted mt-1">Create your JobRadar account for <b>{pendingGoogle.email}</b>.</p>
         </div>
+        <Input label="Mobile Number *" type="tel" placeholder="e.g. 98765 43210" value={mobile} onChange={(e) => setMobile(e.target.value)} data-testid="gate-mobile" />
         <Check checked={terms} onChange={setTerms} testId="gate-terms"><TermsText /></Check>
         <Check checked={comms} onChange={setComms} testId="gate-comms">{COMMS_TEXT}</Check>
         <div className="flex gap-2">
@@ -163,6 +170,7 @@ export function Register() {
   const { registerQuick } = useAuth();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [mobile, setMobile] = useState("");
   const [terms, setTerms] = useState(false);
   const [comms, setComms] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -170,10 +178,11 @@ export function Register() {
     e.preventDefault();
     if (name.trim().length < 2) return notify("Please enter your full name", "error");
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) return notify("Please enter a valid email address", "error");
+    if (!MOBILE_OK(mobile)) return notify("Please enter a valid mobile number", "error");
     if (!terms) return notify("Please accept the Terms of Use and Privacy Policy", "error");
     setLoading(true);
     try {
-      await registerQuick({ full_name: name.trim(), email: email.trim(), accept_terms: true, recruitment_comms: comms });
+      await registerQuick({ full_name: name.trim(), email: email.trim(), mobile: mobile.trim(), accept_terms: true, recruitment_comms: comms });
       notify("Welcome to JobRadar! Your account is ready.", "success");
       navigate("/dashboard");
     } catch (e) {
@@ -185,11 +194,12 @@ export function Register() {
   return (
     <AuthFrame side="Register in seconds. Discover more. Complete your profile to unlock personalised job matching.">
       <h1 className="h-page">Join JobRadar</h1>
-      <p className="muted mt-2 mb-6">Register in seconds — just your name and email. Complete your profile whenever you're ready.</p>
+      <p className="muted mt-2 mb-6">Register in seconds — just your name, email and mobile number. Complete your profile whenever you're ready.</p>
       <OpportunityNotice />
       <form onSubmit={submit} className="mt-6 space-y-4">
         <Input label="Full Name *" placeholder="Your name" value={name} onChange={(e) => setName(e.target.value)} data-testid="reg-name" />
         <Input label="Email Address *" type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} data-testid="reg-email" />
+        <Input label="Mobile Number *" type="tel" placeholder="e.g. 98765 43210" value={mobile} onChange={(e) => setMobile(e.target.value)} data-testid="reg-mobile" />
         <Check checked={terms} onChange={setTerms} testId="reg-consent"><TermsText /></Check>
         <Check checked={comms} onChange={setComms} testId="reg-comms-consent">{COMMS_TEXT}</Check>
         <Button full size="lg" type="submit" title="Create My Account" loading={loading} data-testid="reg-submit" />

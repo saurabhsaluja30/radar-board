@@ -490,6 +490,7 @@ class LoginReq(BaseModel):
 class QuickRegisterReq(BaseModel):
     full_name: str
     email: EmailStr
+    mobile: str = ""
     accept_terms: bool = False
     recruitment_comms: bool = False
 
@@ -505,6 +506,7 @@ class CodeVerifyReq(BaseModel):
 
 class GoogleCompleteReq(BaseModel):
     pending_token: str
+    mobile: str = ""
     accept_terms: bool = False
     recruitment_comms: bool = False
 
@@ -720,6 +722,15 @@ async def _send_welcome(user_id: str, offer: str) -> None:
                            html=_welcome_html(first, offer)))
 
 
+def _clean_mobile(mobile: str) -> str:
+    """Digits with an optional leading +; 10-15 digits (e.g. 9876543210 or +91 98765 43210)."""
+    raw = (mobile or "").strip()
+    digits = re.sub(r"\D", "", raw)
+    if not 10 <= len(digits) <= 15 or re.search(r"[^\d\s+()-]", raw):
+        raise HTTPException(status_code=400, detail="Please enter a valid mobile number")
+    return ("+" if raw.startswith("+") else "") + digits
+
+
 def _clean_name(name: str) -> str:
     n = " ".join((name or "").replace("<", " ").replace(">", " ").split())[:80]
     if len(n) < 2:
@@ -727,11 +738,12 @@ def _clean_name(name: str) -> str:
     return n
 
 
-async def _create_candidate(email: str, full_name: str, provider: str, picture: Optional[str] = None) -> str:
+async def _create_candidate(email: str, full_name: str, provider: str, picture: Optional[str] = None,
+                            mobile: Optional[str] = None) -> str:
     user_id = f"user_{uuid.uuid4().hex[:12]}"
     try:
         await db.users.insert_one({
-            "user_id": user_id, "email": email, "full_name": full_name, "mobile": None, "password": None,
+            "user_id": user_id, "email": email, "full_name": full_name, "mobile": mobile, "password": None,
             "role": "candidate", "auth_provider": provider, "picture": picture, "preferred_function": None,
             "preferred_location": None, "preferred_experience": None, "consent": True, "talent_db_consent": False,
             "suspended": False, "created_at": now_iso(), "updated_at": now_iso(), "status": "active"})
@@ -754,9 +766,10 @@ async def register_quick(req: QuickRegisterReq):
         raise HTTPException(status_code=400, detail="You must accept the Terms of Use and Privacy Policy")
     email = req.email.lower().strip()
     name = _clean_name(req.full_name)
+    mobile = _clean_mobile(req.mobile)
     if await db.users.find_one({"email": email}, {"_id": 1}):
         raise HTTPException(status_code=400, detail="An account with this email already exists. Please log in.")
-    user_id = await _create_candidate(email, name, "email")
+    user_id = await _create_candidate(email, name, "email", mobile=mobile)
     await _after_signup(user_id, "email", req.recruitment_comms)
     token = await create_session(user_id)
     user = await db.users.find_one({"user_id": user_id}, USER_SAFE)
@@ -926,18 +939,14 @@ async def google_session(req: SessionReq):
         user_id = existing["user_id"]
         await db.users.update_one({"user_id": user_id}, {"$set": {
             "picture": data.get("picture"), "updated_at": now_iso()}})
-    elif not req.accept_terms:
-        # New Google user who hasn't accepted the Terms yet: hold the verified identity briefly, create nothing.
+    else:
+        # New Google user: hold the verified identity briefly until they accept the Terms and give a mobile number.
         pending = secrets.token_urlsafe(24)
         await db.pending_signups.insert_one({
             "token_hash": hashlib.sha256(pending.encode()).hexdigest(), "email": email, "name": data.get("name"),
             "picture": data.get("picture"), "created_at": now_iso(),
             "expires_at": now_utc() + timedelta(minutes=PENDING_SIGNUP_MINUTES)})
         return {"needs_terms": True, "pending_token": pending, "email": email, "name": data.get("name")}
-    else:
-        user_id = await _create_candidate(email, _clean_name(data.get("name") or email.split("@")[0]), "google",
-                                          data.get("picture"))
-        await _after_signup(user_id, "google", req.recruitment_comms)
     token = await create_session(user_id)
     user = await db.users.find_one({"user_id": user_id}, USER_SAFE)
     return {"session_token": token, "token": token, "user": user}
@@ -947,6 +956,7 @@ async def google_session(req: SessionReq):
 async def google_session_complete(req: GoogleCompleteReq):
     if not req.accept_terms:
         raise HTTPException(status_code=400, detail="You must accept the Terms of Use and Privacy Policy")
+    mobile = _clean_mobile(req.mobile)
     p = await db.pending_signups.find_one_and_delete({"token_hash": hashlib.sha256(req.pending_token.encode()).hexdigest()})
     exp = (p or {}).get("expires_at")
     if exp is not None and exp.tzinfo is None:
@@ -960,7 +970,7 @@ async def google_session_complete(req: GoogleCompleteReq):
         user_id = existing["user_id"]
     else:
         user_id = await _create_candidate(p["email"], _clean_name(p.get("name") or p["email"].split("@")[0]), "google",
-                                          p.get("picture"))
+                                          p.get("picture"), mobile=mobile)
         await _after_signup(user_id, "google", req.recruitment_comms)
     token = await create_session(user_id)
     user = await db.users.find_one({"user_id": user_id}, USER_SAFE)

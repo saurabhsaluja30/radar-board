@@ -60,7 +60,7 @@ export function AuthProvider({ children }) {
             method: "POST", auth: false,
             body: { session_id: sid, accept_terms: !!terms, recruitment_comms: terms ? !!terms.comms : null },
           });
-          if (res.needs_terms) setPendingGoogle({ token: res.pending_token, email: res.email, name: res.name });
+          if (res.needs_terms) setPendingGoogle({ token: res.pending_token, email: res.email, name: res.name, accepted: !!terms, comms: !!terms?.comms });
           else await setToken(res.token);
           return;
         }
@@ -99,8 +99,8 @@ export function AuthProvider({ children }) {
     verifyCode: (email, code) => post("/auth/login-code/verify", { email, code }),
     pendingGoogle,
     cancelGoogle: () => setPendingGoogle(null),
-    completeGoogle: async (recruitment_comms) => {
-      await post("/auth/session/complete", { pending_token: pendingGoogle.token, accept_terms: true, recruitment_comms });
+    completeGoogle: async (recruitment_comms, mobile) => {
+      await post("/auth/session/complete", { pending_token: pendingGoogle.token, accept_terms: true, recruitment_comms, mobile });
       setPendingGoogle(null);
     },
     googleLogin: (opts) => {
