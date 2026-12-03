@@ -51,6 +51,8 @@ Web version of the user's RADAR mobile app (github.com/saurabhsaluja30/radar-pre
 | APIFY_TOKEN, APIFY_WEBHOOK_SECRET, PUBLIC_BACKEND_URL | for job imports | Apify |
 | SEED_DEMO_DATA, ENABLE_DEV_TOOLS, RATE_LIMITS=off | test servers only | Demo data, developer panel, no rate limits |
 
+- 2026-12: Simplified registration — name + email (no password/OTP), emailed 6-digit login code, optional password later, Google with Terms acceptance step (pending_signups), terms/privacy + recruitment-comms consent records, new welcome email (one per account), dashboard welcome messaging. NOT tested by testing agent (user skipped); backend curl checks passed.
+
 ## Backlog
 - P0 before taking real money: GST tax invoice (GSTIN, SAC, tax breakup); Razorpay live-mode activation.
 - P1: Proration on upgrade (remaining days are currently lost); admin-initiated refunds; Razorpay Subscriptions / UPI AutoPay.
