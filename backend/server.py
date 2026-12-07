@@ -158,8 +158,16 @@ async def send_and_log_email(*, candidate_id: Optional[str], to: str, email_type
     }
     try:
         _assert_safe_email(subject, html)
-        if EMAIL_KEY:
+        if EMAIL_KEY and _email_cooling():
+            # Provider limit hit recently: don't call it again yet; the email-retry cron re-sends this later.
+            log["delivery_status"] = "failed"
+            log["error_message"] = RATE_LIMIT_MSG
+            log["rate_limited"] = True
+        elif EMAIL_KEY:
             resp = await _paced_send(to, subject, html)
+            if resp.status_code == 429:
+                _email_last["cool_until"] = asyncio.get_event_loop().time() + EMAIL_COOLDOWN
+                log["rate_limited"] = True
             if resp.status_code in (200, 202):
                 log["delivery_status"] = "sent"
                 try:
@@ -168,7 +176,7 @@ async def send_and_log_email(*, candidate_id: Optional[str], to: str, email_type
                     pass
             else:
                 log["delivery_status"] = "failed"
-                log["error_message"] = ("Email service rate limit reached — use Retry failed" if resp.status_code == 429
+                log["error_message"] = (RATE_LIMIT_MSG if resp.status_code == 429
                                         else f"{resp.status_code}: {resp.text[:200]}")
     except Exception as e:
         log["delivery_status"] = "failed"
@@ -192,8 +200,14 @@ def _bg(coro):
 
 
 _email_lock = asyncio.Lock()
-_email_last = {"t": 0.0}
+_email_last = {"t": 0.0, "cool_until": 0.0}
 EMAIL_MIN_GAP = 0.6
+EMAIL_COOLDOWN = 120  # seconds to stop calling the provider after a 429
+RATE_LIMIT_MSG = "Email service limit reached — will be re-sent automatically"
+
+
+def _email_cooling() -> bool:
+    return asyncio.get_event_loop().time() < _email_last["cool_until"]
 
 
 async def _paced_send(to: str, subject: str, html: str):
@@ -1929,7 +1943,13 @@ async def admin_retry_failed(admin=Depends(require_admin)):
 
 
 async def _resend(failed: list):
-    for f in failed:
+    for i, f in enumerate(failed):
+        if _email_cooling():
+            # Provider still limiting: put the rest back untouched for the next run.
+            for x in failed[i:]:
+                await db.email_logs.update_one({"email_id": x["email_id"]},
+                                               {"$set": {"delivery_status": "failed", "retry_html": x["retry_html"]}})
+            return
         if f.get("candidate_id"):
             u = await db.users.find_one({"user_id": f["candidate_id"]}, {"_id": 0, "suspended": 1})
             if not u or u.get("suspended"):
@@ -1938,7 +1958,9 @@ async def _resend(failed: list):
                                  subject=f["subject"], html=f["retry_html"], retry_count=(f.get("retry_count") or 0) + 1)
 
 
-EMAIL_RETRY_BATCH = 8
+EMAIL_RETRY_BATCH = 10
+EMAIL_MAX_RETRIES = 2          # other failures
+EMAIL_MAX_RATE_RETRIES = 12    # provider-limit failures keep trying for a few hours
 
 
 @api.post("/cron/email-retry")
@@ -1949,13 +1971,44 @@ async def cron_email_retry(request: Request, authorization: Optional[str] = Head
     if not secret or not hmac.compare_digest(token, secret):
         raise HTTPException(status_code=401, detail="Unauthorized")
     cutoff = (now_utc() - timedelta(minutes=10)).isoformat()
-    failed = await db.email_logs.find({"delivery_status": "failed", "retry_html": {"$exists": True},
-                                       "retry_count": {"$not": {"$gte": 2}}, "date_sent": {"$lte": cutoff}},
+    failed = await db.email_logs.find({"delivery_status": "failed", "retry_html": {"$exists": True}, "date_sent": {"$lte": cutoff},
+                                       "$or": [{"retry_count": {"$not": {"$gte": EMAIL_MAX_RETRIES}}},
+                                               {"rate_limited": True, "retry_count": {"$lt": EMAIL_MAX_RATE_RETRIES}},
+                                               {"error_message": {"$regex": "rate.?limit", "$options": "i"},
+                                                "retry_count": {"$lt": EMAIL_MAX_RATE_RETRIES}}]},
                                       {"_id": 0}).sort("date_sent", 1).to_list(EMAIL_RETRY_BATCH)
     ids = [f["email_id"] for f in failed]
     await db.email_logs.update_many({"email_id": {"$in": ids}}, {"$set": {"delivery_status": "retried"}, "$unset": {"retry_html": ""}})
     _bg(_ops.tracked("email-retry", _resend(failed)))
     return {"accepted": True, "queued": len(failed)}
+
+
+FREQUENT_CRONS = ("/api/cron/email-retry", "/api/cron/resume-retry", "/api/cron/apify-poll", "/api/cron/smartmatch-queue")
+
+
+@api.post("/cron/every-15")
+async def cron_every_15(authorization: Optional[str] = Header(None), x_webhook_id: Optional[str] = Header(None)):
+    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    # One platform schedule fans out to the frequent jobs (the platform allows 5 schedules, 15-minute minimum).
+    secret = os.environ.get("WEBHOOK_CRON_SECRET") or ""
+    token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
+    if not secret or not hmac.compare_digest(token, secret):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    run_id = x_webhook_id or uuid.uuid4().hex
+
+    async def fan_out():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://internal", timeout=60) as c:
+            for path in FREQUENT_CRONS:
+                try:
+                    r = await c.post(path, json={"run_id": f"{run_id}:{path}"},
+                                     headers={"Authorization": f"Bearer {secret}", "X-Webhook-Id": f"{run_id}:{path}"})
+                    if r.status_code >= 300:
+                        logger.warning("cron %s returned %s", path, r.status_code)
+                except Exception as e:  # noqa: BLE001 - one job failing must not stop the others
+                    logger.warning("cron %s failed: %s", path, e)
+
+    _bg(fan_out())
+    return {"accepted": True}
 
 
 @api.get("/admin/plans")
