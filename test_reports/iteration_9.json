@@ -1,0 +1,32 @@
+{
+  "summary": "Tested the Jooble-first candidate job search live on the preview with the real JOOBLE_API_KEY, using 1 Jooble request in total. All 16 live backend checks passed, and the UI checks for the admin personal card passed. Happy path: a TEST candidate (Data Analyst, Bengaluru, skills SQL and Power BI) clicked POST /api/me/job-search and got mode=started. It used 1 Jooble request (jooble_usage 0->1), the search finished as status done with source jooble and run_id jooble_ps_..., and no Apify run started. GET showed status done with 4 jobs, under the limit of 5. All 4 created jobs were Draft, Pending Verification and new_import, with imported_via jooble and an in.jooble.org/jdp application_link. A second click the same day returned mode=already. Fallback: with jooble_usage forced to 100 and paid_runs_approved=false, a second candidate got 429 'Live job search is paused for today. Try again tomorrow.' Jooble was not called (count stayed 100), the quota went back to free, and no Apify run started. The admin overview's personal_today showed jooble_configured true, jooble_used 100 and jooble_limit 100. Admin UI: /admin/job-sources personal-card shows personal-jooble-usage 'Jooble is searched first (free, CV titles + skills): 1 of 100 requests used today...'. personal-blocked did not show with personal_search_enabled on, Apify not approved and Jooble configured.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/me/job-search (jooble_first)", "issue": "6 of the 10 Jooble results for 'Data Analyst SQL Power BI' / Bengaluru were skipped by the importer as 'posted more than 30 days ago', because Jooble's 'updated' field is often old. The candidate got only 4 of 5 jobs. There is no Apify top-up when Jooble returns some new jobs but fewer than the limit, which may be intended."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Admin > Job Sources > Candidate job search card", "issues": ["The card description still says 'Candidates get one live LinkedIn search a day...', which is out of date now that Jooble is searched first.", "The Jooble usage line is small light-gray text (text-xs text-gray-500) and easy to miss. Consider showing it as a stat or badge."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/manual_jooble_live_check.py"],
+  "action_items": [
+    "Optional: when Jooble returns fewer new jobs than personal_free_jobs because old postings were skipped, consider asking Jooble for more rows or a second page, or letting Apify top up.",
+    "Optional: update the personal-card description copy to mention Jooble."
+  ],
+  "critical_code_review_comments": [
+    "jooble.claim relies on a DuplicateKeyError from the upsert on _id once count reaches 100. This is correct and atomic, and the live check confirmed it.",
+    "jooble.search uses 'or' for JOOBLE_API_URL, so it falls back to a hardcoded default URL. This is acceptable as an external API default.",
+    "A request is claimed (counted) before the HTTP call, so network errors and non-200 responses still use up a daily request. This is conservative and fine."
+  ],
+  "updated_files": ["/app/backend/tests/manual_jooble_live_check.py (new live check script)"],
+  "success_rate": {"backend": "100% (16/16 live checks)", "frontend": "100%"},
+  "seed_data_creation": "Created and then deleted 2 TEST_JB candidates and their sessions, 2 personal_searches, the related personal_quota, personal_results and hidden src_ps_/src_pj_ job_sources, the 4 jobs created by Jooble (deleted by the job_ids in run jooble_ps_2905c73cec44's import log) and the import logs. app_settings 'apify' is back to its original state: personal_search_enabled false, paid_runs_approved false. jooble_usage for 2026-12-08 is set to 1, not deleted, because 1 real Jooble request was used.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Live check: export ADMIN_PASSWORD from the backend process env, then run python3 /app/backend/tests/manual_jooble_live_check.py. Each run uses 1 real Jooble request. Do not set KEEP_JOBS=1, so the created jobs get cleaned up. The tests in test_apify_jobs.py skip unless the separate fake test backend is running. The admin card is at /admin/job-sources."
+}

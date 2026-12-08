@@ -220,7 +220,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         day = ist_day(now())
         items: List[dict] = []
         for q in jooble.queries(terms, cv_skills(user)):
-            got = await jooble.search(db, day, q, "" if city == "India" else city, ROWS)
+            got = await jooble.search(db, day, q, "" if city == "India" else city, 2 * ROWS)  # extra rows: many Jooble posts are too old
             if got is None:
                 break
             items += got

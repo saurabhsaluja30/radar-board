@@ -122,8 +122,8 @@ function PersonalCard({ ov, onSaved }) {
   return (
     <Card className="space-y-4" data-testid="personal-card">
       <div><p className="h-sec">Candidate job search ("Find jobs for me")</p>
-        <p className="text-xs text-gray-500">Candidates get one live LinkedIn search a day for their own preferred title and city, only when they have fewer good matches than the threshold. Searches for the same title, city and seniority on the same day are shared. Today: {t.runs} search{t.runs === 1 ? "" : "es"}, {usd(t.spend_usd)} of {usd(s.personal_daily_cap_usd)}.</p>
-        <p className="mt-1 text-xs text-gray-500" data-testid="personal-jooble-usage">{t.jooble_configured
+        <p className="text-xs text-gray-500">Candidates get one live search a day (Jooble first, then LinkedIn) for their own titles, CV skills and city, only when they have fewer good matches than the threshold. Searches for the same title, city and seniority on the same day are shared. Today: {t.runs} search{t.runs === 1 ? "" : "es"}, {usd(t.spend_usd)} of {usd(s.personal_daily_cap_usd)}.</p>
+        <p className="mt-2 inline-block rounded-lg bg-brand-mist px-3 py-1.5 text-xs font-semibold text-gray-700" data-testid="personal-jooble-usage">{t.jooble_configured
           ? `Jooble is searched first (free, CV titles + skills): ${t.jooble_used} of ${t.jooble_limit} requests used today. Once they run out or Jooble finds nothing new, LinkedIn on Apify is used.`
           : "Jooble isn't set up, so every search uses LinkedIn on Apify."}</p></div>
       <label className="flex items-center justify-between rounded-xl bg-brand-mist p-4 text-sm font-semibold">Let candidates search for jobs

@@ -62,3 +62,12 @@ Web version of the user's RADAR mobile app (github.com/saurabhsaluja30/radar-pre
 
 ## Credentials
 See /app/memory/test_credentials.md
+
+## 2026-12-08 — Jooble job search (Jooble first, Apify fallback)
+- backend/jooble.py: Jooble REST (in.jooble.org, key JOOBLE_API_KEY secret), atomic daily counter `jooble_usage` (_id = IST day, limit 100); 403/429 marks the day used up.
+- personal_search.find_jobs: Jooble first (title + top 2 CV skills, other titles; up to 3 requests, 20 rows each) → shared importer (Draft / Pending Verification, imported_via "jooble"). If Jooble is used up, unreachable or brings nothing new → existing Apify LinkedIn run (paid approval + spend cap still apply).
+- Candidate search is enabled when Jooble is configured even if paid Apify runs aren't approved.
+- Admin candidate-search card shows Jooble requests used today.
+- Tests: test_apify_jobs.py::test_personal_search_jooble_then_apify (fake server), testing agent iteration 9 (live) passed.
+- Known: some Jooble posts are older than 30 days and are skipped; a candidate may get fewer than 5 jobs from Jooble (no Apify top-up).
+- Still pending from earlier: email retry cron verification in production.
