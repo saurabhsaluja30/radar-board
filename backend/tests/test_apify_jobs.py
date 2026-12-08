@@ -3,6 +3,7 @@
 # The flow test needs a backend started with:
 #   APIFY_API_BASE=http://127.0.0.1:8099 APIFY_TOKEN=test-token APIFY_WEBHOOK_SECRET=hook-secret
 #   PUBLIC_BACKEND_URL=http://127.0.0.1:<port> WEBHOOK_CRON_SECRET=<secret>
+#   JOOBLE_API_URL=http://127.0.0.1:8099/jooble/ JOOBLE_API_KEY=jooble-key
 # and APIFY_TEST_BACKEND_URL pointing at it. It is skipped otherwise.
 import json
 import os
@@ -192,6 +193,9 @@ class Fake:
     status = "SUCCEEDED"
     started: list = []
     events = 0
+    jooble: list = []  # Jooble results; empty means "Jooble found nothing" (Apify takes over)
+    jooble_code = 200
+    jooble_calls: list = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -208,6 +212,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlsplit(self.path)
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if u.path.startswith("/jooble/"):
+            Fake.jooble_calls.append({"key": u.path.rsplit("/", 1)[-1], **body})
+            return self.send({"totalCount": len(Fake.jooble), "jobs": Fake.jooble}, Fake.jooble_code)
         if u.path.startswith("/v2/acts/") and u.path.endswith("/runs"):
             rid = f"fake_{uuid.uuid4().hex[:8]}"
             Fake.started.append({"actor": u.path.split("/")[3], "input": body, "params": parse_qs(u.query),
@@ -714,6 +721,54 @@ class TestApifyFlow:
         assert requests.post(f"{api}/me/job-search", headers=o).json()["mode"] == "started"
         inp = Fake.started[-1]["input"]
         assert inp["titles"] == ["TEST_PS Pilot"] and inp["rows"] == 10
+        self.settings(personal_search_enabled=False)
+
+    # Jooble first (free, 100 requests a day); Apify LinkedIn only when Jooble is used up or finds nothing new.
+    def test_personal_search_jooble_then_apify(self):
+        api = self.api
+        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+        self.db.jooble_usage.delete_one({"_id": today})
+        self.settings(personal_search_enabled=True, personal_free_jobs=5, personal_paid_jobs=10, personal_daily_cap_usd=2,
+                      personal_db_threshold=10, personal_max_parallel=5, posted_within_days=7)
+        j_id, j = self.candidate("jooble", "TEST_PS Data Analyst", "Testnagar")
+        self.db.users.update_one({"user_id": j_id}, {"$set": {"resume_profile": {"skills": ["SQL", "Power BI"], "designations": ["TEST_PS BI Analyst"]}}})
+        Fake.jooble = [{"title": f"TEST_PS Data Analyst {i}", "company": f"TEST_PS Jco {i}", "location": "Testnagar",
+                        "snippet": "<b>SQL</b> and Power BI reporting role " * 10, "salary": "", "type": "Full-time",
+                        "link": f"https://in.jooble.org/jdp/77000{i}", "updated": datetime.now(timezone.utc).isoformat(), "id": 77000 + i}
+                       for i in range(7)]
+        Fake.jooble_code, Fake.jooble_calls = 200, []
+        before = len(Fake.started)
+        r = requests.post(f"{api}/me/job-search", headers=j)
+        assert r.status_code == 200 and r.json()["mode"] == "started", r.text
+        assert len(Fake.started) == before, "Jooble found jobs: no Apify run"
+        assert [c["keywords"] for c in Fake.jooble_calls] == ["TEST_PS Data Analyst SQL Power BI", "TEST_PS BI Analyst"]
+        assert all(c["key"] == "jooble-key" and c["location"] == "Testnagar" for c in Fake.jooble_calls)
+        st = requests.get(f"{api}/me/job-search", headers=j).json()
+        assert (st["status"], st["delivered_today"], len(st["jobs"])) == ("done", 5, 5), st
+        job = self.db.jobs.find_one({"job_id": st["jobs"][0]["job_id"]})
+        assert job["status"] == "Draft" and job["review_status"] == "new_import" and job["imported_via"] == "jooble"
+        assert job["application_link"].startswith("https://in.jooble.org/jdp/")
+        assert self.db.jooble_usage.find_one({"_id": today})["count"] == 2
+        ov = requests.get(f"{api}/admin/apify/overview", headers=self.h).json()["personal_today"]
+        assert ov["jooble_configured"] and ov["jooble_used"] == 2 and ov["jooble_limit"] == 100
+
+        # Daily limit reached: Jooble isn't called, Apify LinkedIn takes over.
+        self.db.jooble_usage.update_one({"_id": today}, {"$set": {"count": 100}})
+        Fake.jooble_calls = []
+        k_id, k = self.candidate("jooble2", "TEST_PS Data Engineer", "Testnagar")
+        assert requests.post(f"{api}/me/job-search", headers=k).json()["mode"] == "started"
+        assert Fake.jooble_calls == [] and len(Fake.started) == before + 1
+
+        # Jooble refusing the key (allowance spent) also falls back, and marks today used up.
+        self.db.jooble_usage.delete_one({"_id": today})
+        Fake.jooble_code = 403
+        l_id, l = self.candidate("jooble3", "TEST_PS Data Scientist", "Testnagar")
+        assert requests.post(f"{api}/me/job-search", headers=l).json()["mode"] == "started"
+        assert len(Fake.jooble_calls) == 1 and len(Fake.started) == before + 2
+        assert self.db.jooble_usage.find_one({"_id": today})["count"] == 100
+        Fake.jooble, Fake.jooble_code = [], 200
+        self.db.jooble_usage.delete_one({"_id": today})
+        self.db.jobs.delete_many({"company": {"$regex": "^TEST_PS Jco"}})
         self.settings(personal_search_enabled=False)
 
     def test_cron_once_per_day(self):

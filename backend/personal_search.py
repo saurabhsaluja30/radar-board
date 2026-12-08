@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+import jooble
 from apify_jobs import LINKEDIN_ACTOR, PERSONAL_TYPE, linkedin_levels, too_old
 from locations import candidate_locations
 from smartmatch import PROFILE_INCOMPLETE_MSG, candidate_lists, discovery_status
@@ -197,7 +198,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                                                           {"_id": 0, "admin_notes": 0, "verification_score": 0}).to_list(None)}
         search = await db.personal_searches.find_one({"search_id": quota.get("search_id")},
                                                      {"_id": 0, "title": 1, "city": 1}) if quota.get("search_id") else None
-        enabled = bool(s["personal_search_enabled"] and s["paid_runs_approved"] and apify_helpers["token"]())
+        enabled = bool(s["personal_search_enabled"] and (jooble.api_key() or (s["paid_runs_approved"] and apify_helpers["token"]())))
         ready = discovery_status(user)["ready"]
         if not ready:
             rows = []  # personalised results stay hidden until the profile, CV and locations are complete
@@ -208,6 +209,46 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                 "jobs": [{**serialize_job(jobs[x["job_id"]], bool(m.get("is_active"))), "found_at": x["delivered_at"],
                           "match_score": x.get("score")} for x in rows if x["job_id"] in jobs]}
 
+    def cv_skills(user: dict) -> List[str]:
+        sk = (user.get("resume_profile") or {}).get("skills") or user.get("skills") or []
+        return [x.strip() for x in (sk.split(",") if isinstance(sk, str) else sk) if isinstance(x, str) and x.strip()]
+
+    async def jooble_first(search_id: str, src: dict, terms: List[str], city: str, user: dict) -> bool:
+        """Search Jooble; True when it brought back jobs and they were handed out (no Apify run needed)."""
+        if not jooble.api_key():
+            return False
+        day = ist_day(now())
+        items: List[dict] = []
+        for q in jooble.queries(terms, cv_skills(user)):
+            got = await jooble.search(db, day, q, "" if city == "India" else city, ROWS)
+            if got is None:
+                break
+            items += got
+        if not items:
+            return False
+        run_id = f"jooble_{search_id}"
+        jsrc = {**src, "source_id": src["source_id"].replace("src_ps_", "src_pj_"), "name": src["name"].replace("Personal:", "Jooble:")}
+        await db.job_sources.update_one({"source_id": jsrc["source_id"]}, {"$set": {**jsrc, "actor_id": None}, "$setOnInsert": {
+            "date_added": now_iso(), "added_by": "system", "jobs_imported": 0, "failed_attempts": 0, "last_error": None}}, upsert=True)
+        summary = await apify_helpers["import_items"](items, [jsrc], run_id, via="jooble")
+        if summary["created"]:
+            sm_helpers["invalidate_jobs"]()
+        logs = await db.job_import_logs.find({"run_id": run_id, "job_id": {"$ne": None},
+                                              "action": {"$in": ["created", "updated", "unchanged", "changed_at_source"]}},
+                                             {"_id": 0, "job_id": 1}).to_list(None)
+        job_ids = list(dict.fromkeys(x["job_id"] for x in logs))
+        waiters = (await db.personal_searches.find_one({"search_id": search_id}, {"waiters": 1}) or {}).get("waiters") or []
+        seen = set(await db.personal_results.distinct("job_id", {"user_id": {"$in": waiters}, "job_id": {"$in": job_ids}}))
+        if not [j for j in job_ids if j not in seen]:  # nothing new from Jooble today: let Apify try
+            return False
+        await db.job_sources.update_one({"source_id": jsrc["source_id"]}, {"$set": {"last_checked_at": now_iso(), "last_success_at": now_iso()}})
+        search = await db.personal_searches.find_one_and_update(
+            {"search_id": search_id}, {"$set": {"status": "done", "source": "jooble", "run_id": run_id, "job_ids": job_ids,
+                                                "summary": summary, "done_at": now_iso()}},
+            projection={"_id": 0}, return_document=ReturnDocument.AFTER)
+        await deliver(search, search.get("waiters") or [])
+        return True
+
     @r.get("/me/job-search")
     async def my_search(user=Depends(get_current_user)):
         require_candidate(user)
@@ -217,7 +258,8 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
     async def find_jobs(user=Depends(get_current_user)):
         require_candidate(user)
         s = await settings()
-        if not s["personal_search_enabled"] or not s["paid_runs_approved"] or not apify_helpers["token"]():
+        apify_ok = bool(s["paid_runs_approved"] and apify_helpers["token"]())
+        if not s["personal_search_enabled"] or not (jooble.api_key() or apify_ok):
             raise HTTPException(503, "Job search isn't available right now. Your matches below are still updated daily.")
         uid, t = user["user_id"], now()
         day = ist_day(t)
@@ -248,8 +290,6 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             return {"mode": "already", **await status_payload(user, s)}
 
         try:
-            if await spent_today(day) >= s["personal_daily_cap_usd"]:
-                raise HTTPException(429, "Live job search is paused for today. Try again tomorrow.")
             terms, city = titles, pick_city(cities, day)
             title = ", ".join(terms)
             years = years_of(user.get("total_experience"))
@@ -290,6 +330,15 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             await db.job_sources.update_one({"source_id": src_id}, {"$set": src, "$setOnInsert": {
                 "date_added": now_iso(), "added_by": "system", "last_checked_at": None, "last_success_at": None,
                 "jobs_imported": 0, "failed_attempts": 0, "last_error": None}}, upsert=True)
+
+            if await jooble_first(search_id, src, terms, city, user):
+                return {"mode": "started", **await status_payload(user, s)}
+            # Jooble used up for today or found nothing: fall back to the LinkedIn search on Apify.
+            if not apify_ok or await spent_today(day) >= s["personal_daily_cap_usd"]:
+                await db.personal_searches.update_one({"search_id": search_id}, {"$set": {"status": "failed", "error": "no source"}})
+                waiters = (await db.personal_searches.find_one({"search_id": search_id}, {"waiters": 1}) or {}).get("waiters") or [uid]
+                await release(waiters, day, search_id, "no source left today")
+                raise HTTPException(429, "Live job search is paused for today. Try again tomorrow.")
             remaining = round(s["personal_daily_cap_usd"] - await spent_today(day), 2)
             try:
                 started = await apify_helpers["start_runs"]([src], "personal", None, parallel=True,

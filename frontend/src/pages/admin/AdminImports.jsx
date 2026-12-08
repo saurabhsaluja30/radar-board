@@ -122,10 +122,13 @@ function PersonalCard({ ov, onSaved }) {
   return (
     <Card className="space-y-4" data-testid="personal-card">
       <div><p className="h-sec">Candidate job search ("Find jobs for me")</p>
-        <p className="text-xs text-gray-500">Candidates get one live LinkedIn search a day for their own preferred title and city, only when they have fewer good matches than the threshold. Searches for the same title, city and seniority on the same day are shared. Today: {t.runs} search{t.runs === 1 ? "" : "es"}, {usd(t.spend_usd)} of {usd(s.personal_daily_cap_usd)}.</p></div>
+        <p className="text-xs text-gray-500">Candidates get one live LinkedIn search a day for their own preferred title and city, only when they have fewer good matches than the threshold. Searches for the same title, city and seniority on the same day are shared. Today: {t.runs} search{t.runs === 1 ? "" : "es"}, {usd(t.spend_usd)} of {usd(s.personal_daily_cap_usd)}.</p>
+        <p className="mt-1 text-xs text-gray-500" data-testid="personal-jooble-usage">{t.jooble_configured
+          ? `Jooble is searched first (free, CV titles + skills): ${t.jooble_used} of ${t.jooble_limit} requests used today. Once they run out or Jooble finds nothing new, LinkedIn on Apify is used.`
+          : "Jooble isn't set up, so every search uses LinkedIn on Apify."}</p></div>
       <label className="flex items-center justify-between rounded-xl bg-brand-mist p-4 text-sm font-semibold">Let candidates search for jobs
         <Switch checked={!!s.personal_search_enabled} onChange={set("personal_search_enabled")} data-testid="personal-enabled" /></label>
-      {ov.settings.personal_search_enabled && (!ov.settings.paid_runs_approved || !ov.token_configured) ? (
+      {ov.settings.personal_search_enabled && !t.jooble_configured && (!ov.settings.paid_runs_approved || !ov.token_configured) ? (
         <p className="rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-800" data-testid="personal-blocked">
           Candidates can't search yet: {!ov.token_configured ? "the Apify token isn't set" : "turn on \"Approve paid Apify runs\" in the settings below and save"}.
         </p>

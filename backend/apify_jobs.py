@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
+
+import jooble
 from ops import tracked
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
@@ -579,7 +581,7 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
                 return x
         return srcs[0]
 
-    async def import_items(items: List[dict], srcs: List[dict], run_id: str) -> dict:
+    async def import_items(items: List[dict], srcs: List[dict], run_id: str, via: str = "apify") -> dict:
         summary = {"items": len(items), "created": 0, "updated": 0, "changed_at_source": 0, "closed": 0, "duplicates": 0,
                    "flagged": 0, "skipped": 0}
         rows = [(it, normalise(it)) for it in items if isinstance(it, dict)]
@@ -648,7 +650,7 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
             doc = {**fields, "job_id": jid, "status": "Draft", "verification_status": "Pending Verification",
                    "review_status": "new_import", "flags": flags, "duplicate_of": dup["job_id"] if dup else None,
                    "content_hash": n["content_hash"], "source_id": src["source_id"], "source_name": src["name"],
-                   "job_source": "Approved external job feed / API", "imported_via": "apify", "last_import_run": run_id,
+                   "job_source": "Approved external job feed / API", "imported_via": via, "last_import_run": run_id,
                    "industry_category": src.get("category") or None, "industry": src.get("category") or "",
                    "featured": False, "views": 0, "saves": 0, "apply_clicks": 0, "date_added": now_iso(),
                    "date_received": today, "imported_at": now_iso(), "last_seen_at": now_iso(), "last_updated": now_iso(),
@@ -845,7 +847,9 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
         agg = await db.apify_runs.aggregate([{"$match": {"trigger": "personal", "started_at": {"$gte": start.isoformat()}}},
                                              {"$group": {"_id": None, "runs": {"$sum": 1},
                                                          "usd": {"$sum": {"$ifNull": ["$cost_usd", "$cost_cap_usd"]}}}}]).to_list(1)
-        return {"runs": agg[0]["runs"], "spend_usd": round(agg[0]["usd"], 4)} if agg else {"runs": 0, "spend_usd": 0.0}
+        out = {"runs": agg[0]["runs"], "spend_usd": round(agg[0]["usd"], 4)} if agg else {"runs": 0, "spend_usd": 0.0}
+        return {**out, "jooble_configured": bool(jooble.api_key()), "jooble_used": await jooble.usage(db, now().astimezone(ist).date().isoformat()),
+                "jooble_limit": jooble.DAILY_LIMIT}
 
     @r.get("/admin/apify/overview")
     async def overview(admin=Depends(require_admin)):
@@ -1096,4 +1100,4 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
         return {"done": done, "skipped": skipped}
 
     return r, {"daily_cycle": daily_cycle, "poll_pending": poll_pending, "settings": settings, "start_runs": start_runs,
-               "token": token, "after_finalize": after_finalize}
+               "token": token, "after_finalize": after_finalize, "import_items": import_items}

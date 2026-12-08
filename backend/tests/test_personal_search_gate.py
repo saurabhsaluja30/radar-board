@@ -62,7 +62,9 @@ def test_enabled_without_approval_is_disabled_for_candidate(admin, cand, origina
     r = cand.get(f"{API}/me/job-search")
     assert r.status_code == 200
     d = r.json()
-    assert d["enabled"] is False
+    # Jooble (free) still runs searches without paid Apify approval
+    jooble_on = admin.get(f"{API}/admin/apify/overview").json()["personal_today"]["jooble_configured"]
+    assert d["enabled"] is jooble_on
     assert isinstance(d["jobs"], list) and "limit" in d
 
 
