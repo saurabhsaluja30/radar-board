@@ -71,3 +71,9 @@ See /app/memory/test_credentials.md
 - Tests: test_apify_jobs.py::test_personal_search_jooble_then_apify (fake server), testing agent iteration 9 (live) passed.
 - Known: some Jooble posts are older than 30 days and are skipped; a candidate may get fewer than 5 jobs from Jooble (no Apify top-up).
 - Still pending from earlier: email retry cron verification in production.
+
+## 2026-12-08 — LinkedIn top-up after Jooble
+- Jooble jobs are given right away; if the candidate is still short of today's limit (5 free / members more) and paid Apify runs + spend cap allow, a LinkedIn (Apify) run tops up the rest when it finishes (deliver() is now incremental: quota.delivered $inc, final flag).
+- If the top-up can't start or fails, the candidate keeps the Jooble jobs (release() marks quotas with delivered>0 as done, not free).
+- Find-jobs card shows "N jobs found so far — looking on LinkedIn for more…".
+- Tests: test_personal_search_jooble_then_apify covers top-up success + failure (23/23 pass with fake server).

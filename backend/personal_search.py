@@ -115,11 +115,14 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         q: dict = {"user_id": {"$in": uids}, "day": day, "status": "running"}
         if search_id:
             q["search_id"] = search_id
+        # Candidates who already got jobs from this search (Jooble before a LinkedIn top-up) keep them: their day is used.
+        await db.personal_quota.update_many({**q, "delivered": {"$gt": 0}}, {"$set": {"status": "done", "done_at": now_iso()}})
         await db.personal_quota.update_many(q, {"$set": {"status": "free", "released_reason": reason[:200],
                                                          "updated_at": now_iso()}})
 
-    async def deliver(search: dict, uids: List[str]):
-        """Give each waiting candidate their share of a finished search."""
+    async def deliver(search: dict, uids: List[str], final: bool = True):
+        """Give each waiting candidate their share of a search. Not final: a top-up search is still to come, so a
+        candidate still short of their daily jobs keeps waiting."""
         s = await settings()
         job_ids = search.get("job_ids") or []
         for uid in uids:
@@ -143,9 +146,11 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                     score = 0
                 ranked.append((score, j))
             ranked.sort(key=lambda x: -x[0])
-            picked = ranked[:await limit_for(uid, s)]
+            limit, had = await limit_for(uid, s), quota.get("delivered", 0)
+            picked = ranked[:max(0, limit - had)]
             if not picked:
-                await release([uid], search["day"], search["search_id"], "no new jobs")
+                if final:
+                    await release([uid], search["day"], search["search_id"], "no new jobs")
                 continue
             at = now_iso()
             try:
@@ -160,8 +165,10 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                 "subject": f"We found {n} new job{'s' if n != 1 else ''} for you",
                 "body": f"{search['title']} in {search['city']}: {n} new job{'s' if n != 1 else ''} picked for your profile.",
                 "sent_at": at, "read_at": None, "created_at": at, "updated_at": at, "attempts": 1})
-            await db.personal_quota.update_one({"user_id": uid, "day": search["day"], "search_id": search["search_id"]},
-                                               {"$set": {"status": "done", "delivered": n, "done_at": at}})
+            upd: dict = {"$inc": {"delivered": n}}
+            if final or had + n >= limit:
+                upd["$set"] = {"status": "done", "done_at": at}
+            await db.personal_quota.update_one({"user_id": uid, "day": search["day"], "search_id": search["search_id"]}, upd)
 
     async def on_run_finished(run: dict, summary: dict):
         if run.get("trigger") != "personal":
@@ -176,7 +183,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         logs = await db.job_import_logs.find({"run_id": run["run_id"], "job_id": {"$ne": None},
                                               "action": {"$in": ["created", "updated", "unchanged", "changed_at_source"]}},
                                              {"_id": 0, "job_id": 1}).to_list(None)
-        job_ids = list(dict.fromkeys(x["job_id"] for x in logs if x.get("job_id")))
+        job_ids = list(dict.fromkeys((search.get("job_ids") or []) + [x["job_id"] for x in logs if x.get("job_id")]))
         search = await db.personal_searches.find_one_and_update(
             {"search_id": search["search_id"]}, {"$set": {"status": "done", "job_ids": job_ids, "done_at": now_iso()}},
             projection={"_id": 0}, return_document=ReturnDocument.AFTER)
@@ -213,8 +220,15 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
         sk = (user.get("resume_profile") or {}).get("skills") or user.get("skills") or []
         return [x.strip() for x in (sk.split(",") if isinstance(sk, str) else sk) if isinstance(x, str) and x.strip()]
 
+    async def close_search(search_id: str):
+        search = await db.personal_searches.find_one_and_update(
+            {"search_id": search_id}, {"$set": {"status": "done", "done_at": now_iso()}},
+            projection={"_id": 0}, return_document=ReturnDocument.AFTER)
+        await deliver(search, search.get("waiters") or [])
+
     async def jooble_first(search_id: str, src: dict, terms: List[str], city: str, user: dict) -> bool:
-        """Search Jooble; True when it brought back jobs and they were handed out (no Apify run needed)."""
+        """Search Jooble; True when it brought back new jobs, which are handed out right away. The search stays open
+        so a LinkedIn top-up can follow for candidates still short of their daily jobs."""
         if not jooble.api_key():
             return False
         day = ist_day(now())
@@ -243,10 +257,10 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             return False
         await db.job_sources.update_one({"source_id": jsrc["source_id"]}, {"$set": {"last_checked_at": now_iso(), "last_success_at": now_iso()}})
         search = await db.personal_searches.find_one_and_update(
-            {"search_id": search_id}, {"$set": {"status": "done", "source": "jooble", "run_id": run_id, "job_ids": job_ids,
-                                                "summary": summary, "done_at": now_iso()}},
+            {"search_id": search_id}, {"$set": {"source": "jooble", "jooble_run_id": run_id, "job_ids": job_ids,
+                                                "jooble_summary": summary}},
             projection={"_id": 0}, return_document=ReturnDocument.AFTER)
-        await deliver(search, search.get("waiters") or [])
+        await deliver(search, search.get("waiters") or [], final=False)
         return True
 
     @r.get("/me/job-search")
@@ -284,7 +298,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             await db.personal_quota.find_one_and_update(
                 {"user_id": uid, "day": day, "$or": [{"status": "free"},
                                                      {"status": "running", "started_at": {"$lt": (t - STALE).isoformat()}}]},
-                {"$set": {"status": "running", "started_at": t.isoformat(), "search_id": None, "delivered": 0},
+                {"$set": {"status": "running", "started_at": t.isoformat(), "search_id": None},
                  "$inc": {"attempts": 1}}, upsert=True)
         except DuplicateKeyError:
             return {"mode": "already", **await status_payload(user, s)}
@@ -331,10 +345,16 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                 "date_added": now_iso(), "added_by": "system", "last_checked_at": None, "last_success_at": None,
                 "jobs_imported": 0, "failed_attempts": 0, "last_error": None}}, upsert=True)
 
-            if await jooble_first(search_id, src, terms, city, user):
-                return {"mode": "started", **await status_payload(user, s)}
-            # Jooble used up for today or found nothing: fall back to the LinkedIn search on Apify.
-            if not apify_ok or await spent_today(day) >= s["personal_daily_cap_usd"]:
+            from_jooble = await jooble_first(search_id, src, terms, city, user)
+            can_apify = apify_ok and await spent_today(day) < s["personal_daily_cap_usd"]
+            if from_jooble:
+                # LinkedIn top-up only when this candidate is still short of today's jobs.
+                short = (await db.personal_quota.find_one({"user_id": uid, "day": day}, {"status": 1}) or {}).get("status") == "running"
+                if not (short and can_apify):
+                    await close_search(search_id)
+                    return {"mode": "started", **await status_payload(user, s)}
+            # Jooble used up, found nothing new, or too few: LinkedIn search on Apify.
+            elif not can_apify:
                 await db.personal_searches.update_one({"search_id": search_id}, {"$set": {"status": "failed", "error": "no source"}})
                 waiters = (await db.personal_searches.find_one({"search_id": search_id}, {"waiters": 1}) or {}).get("waiters") or [uid]
                 await release(waiters, day, search_id, "no source left today")
@@ -344,6 +364,9 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
                 started = await apify_helpers["start_runs"]([src], "personal", None, parallel=True,
                                                             cap_usd=max(0.01, min(0.02 * len(terms), remaining)))
             except HTTPException as e:
+                if from_jooble:  # the top-up couldn't start: candidates keep their Jooble jobs
+                    await close_search(search_id)
+                    return {"mode": "started", **await status_payload(user, s)}
                 await db.personal_searches.update_one({"search_id": search_id}, {"$set": {"status": "failed", "error": e.detail}})
                 waiters = (await db.personal_searches.find_one({"search_id": search_id}, {"waiters": 1}) or {}).get("waiters") or [uid]
                 await release(waiters, day, search_id, str(e.detail))

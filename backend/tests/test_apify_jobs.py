@@ -766,6 +766,39 @@ class TestApifyFlow:
         assert requests.post(f"{api}/me/job-search", headers=l).json()["mode"] == "started"
         assert len(Fake.jooble_calls) == 1 and len(Fake.started) == before + 2
         assert self.db.jooble_usage.find_one({"_id": today})["count"] == 100
+        # LinkedIn top-up: Jooble finds 3 fresh jobs (fewer than 5): they're given now, Apify adds the rest.
+        self.db.jooble_usage.delete_one({"_id": today})
+        Fake.jooble_code, Fake.jooble = 200, Fake.jooble[:3]
+        Fake.jooble = [{**x, "title": x["title"].replace("Data Analyst", "Data Architect"),
+                        "link": x["link"] + "9"} for x in Fake.jooble]
+        # Earlier tests leave unfinished personal runs; clear them so the parallel-run limit doesn't block the top-up.
+        self.db.apify_runs.update_many({"trigger": "personal", "processed": False}, {"$set": {"processed": True, "status": "ABORTED"}})
+        t_id, t = self.candidate("topup", "TEST_PS Data Architect", "Testnagar")
+        res = requests.post(f"{api}/me/job-search", headers=t).json()
+        assert res["mode"] == "started" and res["status"] == "running" and res["delivered_today"] == 3, res
+        assert len(Fake.started) == before + 3, "top-up Apify run started"
+        run = self.db.apify_runs.find({"trigger": "personal"}).sort("started_at", -1)[0]
+        self.finish(run["run_id"], self.ps_items(4600000900, 4, "TEST_PS Data Architect"))
+        st = requests.get(f"{api}/me/job-search", headers=t).json()
+        assert (st["status"], st["delivered_today"], len(st["jobs"])) == ("done", 5, 5), st
+        assert self.db.job_notifications.count_documents({"candidate_id": t_id, "source": "personal_search"}) == 2
+
+        # Top-up run fails: the candidate keeps the Jooble jobs and the day counts as used.
+        Fake.jooble = [{**x, "link": x["link"] + "8"} for x in Fake.jooble]
+        u_id, u = self.candidate("topup2", "TEST_PS Data Architect", "Testnagar", years=12)
+        assert requests.post(f"{api}/me/job-search", headers=u).json()["delivered_today"] == 3
+        run = self.db.apify_runs.find({"trigger": "personal"}).sort("started_at", -1)[0]
+        Fake.status = "FAILED"
+        requests.post(f"{api}/apify/webhook", json={"resource": {"id": run["apify_run_id"]}}, headers={"X-JobRadar-Webhook": "hook-secret"})
+        for _ in range(40):
+            if self.db.apify_runs.find_one({"run_id": run["run_id"]}).get("processed"):
+                break
+            time.sleep(0.25)
+        time.sleep(0.3)
+        Fake.status = "SUCCEEDED"
+        st = requests.get(f"{api}/me/job-search", headers=u).json()
+        assert (st["status"], st["delivered_today"]) == ("done", 3), st
+
         Fake.jooble, Fake.jooble_code = [], 200
         self.db.jooble_usage.delete_one({"_id": today})
         self.db.jobs.delete_many({"company": {"$regex": "^TEST_PS Jco"}})

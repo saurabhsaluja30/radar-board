@@ -288,6 +288,7 @@ export function FindJobs({ search, onChange, onShow }) {
       const res = await api("/me/job-search", { method: "POST" });
       if (res.mode === "database") notify(`You already have ${res.matches} good matches below — no new search needed today.`, "success");
       else if (res.status === "done") notify("New jobs added to 'Found for you'.", "success");
+      else if (res.delivered_today) notify(`${res.delivered_today} jobs added to 'Found for you'. Looking on LinkedIn for more.`, "success");
       else notify("Searching for jobs for you. We'll notify you when they're ready.", "success");
       onChange?.();
     } catch (e) {
@@ -304,7 +305,8 @@ export function FindJobs({ search, onChange, onShow }) {
       <div>
         <p className="font-extrabold">Find new jobs for me</p>
         <p className="text-sm text-gray-500">
-          {running ? `Searching${search.searching_for ? ` for ${search.searching_for.title} in ${search.searching_for.city}` : ""}… this usually takes a minute.`
+          {running && search.delivered_today ? `${search.delivered_today} job${search.delivered_today === 1 ? "" : "s"} found so far — looking on LinkedIn for more… this usually takes a few minutes.`
+            : running ? `Searching${search.searching_for ? ` for ${search.searching_for.title} in ${search.searching_for.city}` : ""}… this usually takes a minute.`
             : done ? `Today's search found ${search.delivered_today} job${search.delivered_today === 1 ? "" : "s"} for you. Next search after ${reset}.`
             : `We search using the job titles in your profile and CV, then rank results against your CV — up to ${search.limit} new jobs a day${search.is_member ? "" : " (members get more)"}. Resets at ${reset}.`}
         </p>
