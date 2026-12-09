@@ -77,3 +77,6 @@ See /app/memory/test_credentials.md
 - If the top-up can't start or fails, the candidate keeps the Jooble jobs (release() marks quotas with delivered>0 as done, not free).
 - Find-jobs card shows "N jobs found so far — looking on LinkedIn for more…".
 - Tests: test_personal_search_jooble_then_apify covers top-up success + failure (23/23 pass with fake server).
+
+## 2026-12-09 — Admin Candidates: profile % + updates status
+- /api/admin/candidates returns profile_completion (live). Candidates table shows Profile % bar and Updates badge (Opted in / Not chosen / Opted out, from job_alert_consent) with filter chips. Not tested (user will test).

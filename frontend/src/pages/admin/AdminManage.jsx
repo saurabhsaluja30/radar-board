@@ -14,7 +14,7 @@ const SearchBox = ({ value, onChange, placeholder, testId }) => (
 );
 
 const Th = ({ children }) => <th className="px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-gray-400">{children}</th>;
-const Td = ({ children, className = "" }) => <td className={`px-4 py-3.5 align-top text-sm ${className}`}>{children}</td>;
+const Td = ({ children, className = "", ...rest }) => <td className={`px-4 py-3.5 align-top text-sm ${className}`} {...rest}>{children}</td>;
 const Table = ({ head, children }) => (
   <div className="overflow-x-auto rounded-2xl border border-gray-200 bg-white">
     <table className="w-full"><thead className="border-b border-gray-100 bg-gray-50/60"><tr>{head.map((h) => <Th key={h}>{h}</Th>)}</tr></thead>
@@ -216,7 +216,10 @@ export function AdminCandidates() {
   const [ind, setInd] = useState("All");
   const [open, setOpen] = useState(null);
   const { data } = useQuery({ queryKey: ["admin-candidates", q, ind], queryFn: () => api("/admin/candidates", { query: { q, industry: ind } }) });
-  const candidates = data?.candidates || [];
+  const [upd, setUpd] = useState("all");
+  const all = data?.candidates || [];
+  const candidates = upd === "all" ? all : all.filter((c) => (upd === "in" ? c.job_alert_consent === true : c.job_alert_consent !== true));
+  const notOpted = all.filter((c) => c.job_alert_consent !== true).length;
   const act = useAct(["admin-candidates"]);
   const [exporting, setExporting] = useState(false);
   const exportXlsx = () => {
@@ -235,8 +238,13 @@ export function AdminCandidates() {
           <Chip label="All" selected={ind === "All"} onClick={() => setInd("All")} data-testid="cand-ind-all" />
           {INDUSTRIES.map((c) => <Chip key={c} label={INDUSTRY_SHORT[c]} selected={ind === c} onClick={() => setInd(ind === c ? "All" : c)} data-testid={`cand-ind-${c}`} />)}
         </div>
+        <div className="flex flex-wrap gap-2">
+          <Chip label="All updates" selected={upd === "all"} onClick={() => setUpd("all")} data-testid="cand-upd-all" />
+          <Chip label={`Receiving updates (${all.length - notOpted})`} selected={upd === "in"} onClick={() => setUpd("in")} data-testid="cand-upd-in" />
+          <Chip label={`Not opted in to updates (${notOpted})`} selected={upd === "out"} onClick={() => setUpd("out")} data-testid="cand-upd-out" />
+        </div>
       </div>
-      <Table head={["Candidate", "Membership", "Plan / Expiry", "Actions"]}>
+      <Table head={["Candidate", "Profile", "Updates", "Membership", "Plan / Expiry", "Actions"]}>
         {candidates.map((c) => (
           <React.Fragment key={c.user_id}>
             <tr data-testid={`admin-cand-${c.email}`}>
@@ -245,6 +253,15 @@ export function AdminCandidates() {
                   <p className="font-bold text-gray-900 hover:text-brand">{c.full_name || "—"}</p>
                   <p className="text-gray-500">{c.email}</p>
                 </button>
+              </Td>
+              <Td data-testid={`cand-profile-${c.email}`}>
+                <p className="font-bold text-gray-900">{c.profile_completion ?? 0}%</p>
+                <div className="mt-1 h-1.5 w-20 rounded-full bg-gray-200"><div className={`h-1.5 rounded-full ${(c.profile_completion ?? 0) >= 100 ? "bg-emerald-500" : "bg-amber-500"}`} style={{ width: `${Math.min(100, c.profile_completion ?? 0)}%` }} /></div>
+                <p className="mt-1 text-xs text-gray-500">{(c.profile_completion ?? 0) >= 100 ? "Complete" : "Incomplete"}</p>
+              </Td>
+              <Td data-testid={`cand-updates-${c.email}`}>
+                <Badge label={c.job_alert_consent === true ? "Opted in" : c.job_alert_consent === false ? "Opted out" : "Not chosen"}
+                  color={c.job_alert_consent === true ? "success" : c.job_alert_consent === false ? "error" : "warning"} />
               </Td>
               <Td><Badge label={(c.membership_status || "").replace("_", " ")} color={statusColor(c.membership_status)} />{c.suspended ? <span className="ml-1"><Badge label="Suspended" color="error" /></span> : null}</Td>
               <Td className="text-gray-600">{c.plan_name || "—"}<br /><span className="text-gray-400">{formatDate(c.expiry_date)}</span></Td>
@@ -259,7 +276,7 @@ export function AdminCandidates() {
             </tr>
             {open === c.user_id ? (
               <tr className="bg-brand-mist/50" data-testid={`cand-details-${c.email}`}>
-                <td colSpan={4} className="grid gap-1 px-4 py-4 text-sm text-gray-700 md:grid-cols-2">
+                <td colSpan={6} className="grid gap-1 px-4 py-4 text-sm text-gray-700 md:grid-cols-2">
                   <p>Mobile: {c.mobile || "—"}</p>
                   <p>Joined: {formatDate(c.created_at)} · {c.suspended ? "Suspended" : "Active"}</p>
                   <p>Industry: {c.industry || "Not Provided"}</p>

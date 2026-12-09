@@ -1797,6 +1797,9 @@ async def admin_duplicate_job(job_id: str, admin=Depends(require_admin)):
     return {"job": job}
 
 
+from smartmatch import profile_status as _sm_profile_status  # noqa: E402
+
+
 @api.get("/admin/candidates")
 async def admin_candidates(admin=Depends(require_admin), q: Optional[str] = None, industry: Optional[str] = None):
     query: dict = {"role": "candidate"}
@@ -1815,7 +1818,8 @@ async def admin_candidates(admin=Depends(require_admin), q: Optional[str] = None
     for u in users:
         m = ms[u["user_id"]]
         out.append({**u, "membership_status": m["status"], "is_active": m["is_active"],
-                    "plan_name": m["plan_name"], "expiry_date": m["expiry_date"]})
+                    "plan_name": m["plan_name"], "expiry_date": m["expiry_date"],
+                    "profile_completion": _sm_profile_status(u)["completion"]})
     return {"candidates": out}
 
 
