@@ -157,17 +157,41 @@ def build_search_spec(user: dict, day: str) -> dict:
     }
 
 
+def _company_title_key(job: dict) -> str:
+    n = lambda s: re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()  # noqa: E731
+    return f"{n(job.get('company'))}|{n(job.get('title'))}"
+
+
+def dedupe_by_company_title(scored: List[Tuple[int, dict]]) -> List[Tuple[int, dict]]:
+    """Keep only the highest-scoring listing per (company, title) so multi-city reposts don't take multiple slots."""
+    seen_ct, seen_url, out = set(), set(), []
+    for sc, j in sorted(scored, key=lambda x: -x[0]):
+        url = (j.get("original_url") or j.get("application_link") or "").strip().lower()
+        ct = _company_title_key(j)
+        if url and url in seen_url:
+            continue
+        if ct != "|" and ct in seen_ct:
+            continue
+        if url:
+            seen_url.add(url)
+        if ct != "|":
+            seen_ct.add(ct)
+        out.append((sc, j))
+    return out
+
+
 def provider_queue(s: dict, apify_ok: bool) -> List[Tuple[str, str]]:
-    """Ordered list of (provider_name, actor_id) for Apify runs."""
+    """Ordered list of (provider_name, actor_id) for Apify runs.
+    Fantastic.jobs (fast direct ATS) -> Naukri (fast India breadth when enabled) -> LinkedIn (slower fallback)."""
     q: List[Tuple[str, str]] = []
     if not apify_ok:
         return q
     if s.get("fantastic_enabled", True):
         q.append(("fantastic_jobs", FANTASTIC_ACTOR))
-    q.append(("apify_linkedin", LINKEDIN_ACTOR))
     naukri_id = (s.get("naukri_actor_id") or "").strip()
     if s.get("naukri_enabled") and naukri_id:
         q.append(("apify_naukri", naukri_id))
+    q.append(("apify_linkedin", LINKEDIN_ACTOR))
     return q
 
 
@@ -231,7 +255,7 @@ def build_router(db, get_current_user, compute_membership, serialize_job, now_is
             if sc < min_score:
                 continue
             scored.append((sc, j))
-        scored.sort(key=lambda x: -x[0])
+        scored = dedupe_by_company_title(scored)
         if not scored:
             return []
 

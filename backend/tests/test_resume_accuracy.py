@@ -208,15 +208,26 @@ def test_fantastic_actor_input_and_naukri_queue():
     assert payload["locationSearch"] == ["Gurugram", "Remote"]
     assert payload["timeRange"] == "6m"  # posted_within_days=30 (> 7d)
 
-    # Queue order: Fantastic.jobs -> LinkedIn -> Naukri (only when enabled + actor id set)
+    # Queue order: Fantastic.jobs -> Naukri (only when enabled + actor id set) -> LinkedIn
     q_full = personal_search.provider_queue(
         {"fantastic_enabled": True, "naukri_enabled": True, "naukri_actor_id": "acme/naukri-jobs"}, apify_ok=True
     )
-    assert [p for p, _ in q_full] == ["fantastic_jobs", "apify_linkedin", "apify_naukri"]
+    assert [p for p, _ in q_full] == ["fantastic_jobs", "apify_naukri", "apify_linkedin"]
     q_no_naukri = personal_search.provider_queue(
         {"fantastic_enabled": True, "naukri_enabled": False, "naukri_actor_id": ""}, apify_ok=True
     )
     assert [p for p, _ in q_no_naukri] == ["fantastic_jobs", "apify_linkedin"]
+
+
+def test_dedupe_by_company_title_collapses_multicity_reposts():
+    scored = [
+        (52, {"job_id": "r1", "company": "RBL Bank", "title": "Service Delivery Manager", "original_url": "https://naukri.com/1"}),
+        (55, {"job_id": "r2", "company": "RBL Bank", "title": "Service Delivery Manager", "original_url": "https://naukri.com/2"}),
+        (52, {"job_id": "r3", "company": "RBL Bank", "title": "Service Delivery Manager", "original_url": "https://naukri.com/3"}),
+        (60, {"job_id": "f1", "company": "Foundever", "title": "Operations Manager", "original_url": "https://naukri.com/4"}),
+    ]
+    out = personal_search.dedupe_by_company_title(scored)
+    assert [j["job_id"] for _, j in out] == ["f1", "r2"]
 
 
 def test_smartmatch_sdet_beats_java_backend():
