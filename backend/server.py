@@ -425,7 +425,7 @@ def membership_from_sub(sub: Optional[dict]) -> dict:
 # Job serialization
 # ---------------------------------------------------------------------------
 PREVIEW_FIELDS = ["job_id", "title", "company", "function", "sub_function", "industry", "experience_min", "experience_max",
-                  "date_published", "expiry_date", "job_source",
+                  "date_published", "expiry_date", "job_source", "source_provider", "full_description", "link_status",
                   "industry_category", "designation", "region", "location", "city", "country",
                   "currency", "visa_info", "experience_required", "work_mode", "employment_type",
                   "date_added", "last_updated", "featured", "status", "application_deadline",

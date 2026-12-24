@@ -21,6 +21,8 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import httpx
 
 import jooble
+import resume_ai
+from locations import canon_city
 from ops import tracked
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
@@ -39,6 +41,8 @@ ACTOR_PRESETS = {
     "bebity/linkedin-jobs-scraper": {"label": "LinkedIn job search (titles × locations, or company pages)", "price_per_item_usd": 0.0015},
 }
 LINKEDIN_ACTOR = "bebity/linkedin-jobs-scraper"
+FANTASTIC_ACTOR = "fantastic-jobs/career-site-job-listing-api"
+NAUKRI_ACTOR = "blackfalcondata/naukri-jobs-feed"
 LINKEDIN_URL = re.compile(r"^https?://([a-z]{2,3}\.)?(www\.)?linkedin\.com/", re.I)
 LINKEDIN_JOB = re.compile(r"^https?://([a-z]{2,3}\.)?(www\.)?linkedin\.com/jobs/view/(?:[^/?#]*-)?(\d{6,})", re.I)
 DEFAULT_SETTINGS = {
@@ -46,11 +50,26 @@ DEFAULT_SETTINGS = {
     "max_items_per_company": 25, "posted_within_days": 30, "monthly_budget_usd": 15.0, "per_run_cap_usd": 2.0,
     "paid_runs_approved": False, "auto_daily": True,
     "demand_search_enabled": False, "demand_max_pairs": 20, "demand_min_candidates": 2, "demand_jobs_per_pair": 10,
-    # Candidate "Find jobs for me": one live LinkedIn search a day per candidate, shared between candidates
-    # who want the same title, city and seniority that day.
+    # Candidate "Find jobs for me": hybrid shared pool + live Apify search (Fantastic.jobs ATS -> LinkedIn ->
+    # optional configurable Naukri Actor), with Jooble strictly as gated last-resort fallback.
     "personal_search_enabled": False, "personal_free_jobs": 5, "personal_paid_jobs": 10, "personal_daily_cap_usd": 2.0,
-    "personal_db_threshold": 10, "personal_max_parallel": 5,
+    "personal_db_threshold": 5, "personal_max_parallel": 5,
+    "fantastic_enabled": True, "naukri_enabled": False, "naukri_actor_id": NAUKRI_ACTOR,
+    "llm_rerank_enabled": True, "personal_min_score": 50,
 }
+
+
+def provider_for_actor(actor_id: Optional[str], s: Optional[dict] = None) -> str:
+    if not actor_id:
+        return "apify"
+    if actor_id == FANTASTIC_ACTOR:
+        return "fantastic_jobs"
+    if actor_id == LINKEDIN_ACTOR:
+        return "apify_linkedin"
+    naukri_id = ((s or {}).get("naukri_actor_id") or "").strip()
+    if (naukri_id and actor_id == naukri_id) or "naukri" in actor_id.lower():
+        return "apify_naukri"
+    return "apify"
 PERSONAL_TYPE = "Personal search"  # hidden, system-managed source rows (one per title × city × seniority)
 # A job search is a source with no URL: the LinkedIn Actor finds jobs matching its titles, locations and filters.
 SEARCH_TYPE = "Job search (LinkedIn)"
@@ -76,6 +95,26 @@ def too_old(posted_at: Optional[str], today: Optional[date] = None) -> bool:
     if not posted_at:
         return False
     return posted_at < ((today or datetime.now(timezone.utc).date()) - timedelta(days=MAX_POSTED_DAYS)).isoformat()
+
+
+def default_expiry_date(posted_at: Optional[str], deadline: Optional[str], today: Optional[date] = None) -> str:
+    """Default expiry to posted_at (or import date if unknown) + MAX_POSTED_DAYS.
+    If an explicit application_deadline exists and is earlier, keep the earlier deadline."""
+    ref = today or datetime.now(timezone.utc).date()
+    base = ref
+    if posted_at:
+        try:
+            base = date.fromisoformat(str(posted_at)[:10])
+        except ValueError:
+            base = ref
+    cap = (base + timedelta(days=MAX_POSTED_DAYS)).isoformat()
+    if deadline:
+        try:
+            dl = date.fromisoformat(str(deadline)[:10]).isoformat()
+            return min(dl, cap)
+        except ValueError:
+            pass
+    return cap
 
 
 FREQUENCY = {"daily": 20, "weekly": 6.5 * 24, "manual": None}  # hours between automatic runs
@@ -112,7 +151,9 @@ def norm_url(u: Optional[str]) -> Optional[str]:
 
 def dedupe_key(company: str, title: str, location: str) -> str:
     n = lambda s: re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()  # noqa: E731
-    return hashlib.sha1(f"{n(company)}|{n(title)}|{n(location).split(' ')[0] if n(location) else ''}".encode()).hexdigest()
+    head = (location or "").split(",")[0].strip()
+    city = canon_city(head) or n(head)
+    return hashlib.sha1(f"{n(company)}|{n(title)}|{n(city)}".encode()).hexdigest()
 
 
 def strip_html(s: str) -> str:
@@ -122,10 +163,10 @@ def strip_html(s: str) -> str:
 
 
 def _skills_in(text: str) -> List[str]:
-    low = (text or "").lower()
+    low = re.sub(r"robotframework", "robot framework", (text or "").lower())
     found = [t for t in SKILLS["technical"] + SKILLS["functional"] + SKILLS["tools"]
              if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", low)]
-    return found[:15]
+    return list(dict.fromkeys(found))[:20]
 
 
 def _experience(text: str):
@@ -223,30 +264,80 @@ def normalise(item: dict) -> dict:
         desc = strip_html(item["descriptionHtml"])
     desc = (desc or "").strip()[:20000]
     title = str(_first(item, "title", "jobTitle", "position") or "").strip()[:160]
-    company = str(_first(item, "company", "organization", "companyName", "org_linkedin_name") or "").strip()[:120]
-    location = str(_first(item, "location", "locations_derived", "allLocations", "cities_derived") or "").strip()[:160]
+    raw_comp = _first(item, "company", "organization", "companyName", "org_linkedin_name")
+    if isinstance(raw_comp, dict):
+        raw_comp = raw_comp.get("name") or raw_comp.get("companyName") or ""
+    company = str(raw_comp or "").strip()[:120]
+    raw_loc = item.get("location")
+    if isinstance(raw_loc, list):
+        location = ", ".join(str(x).strip() for x in raw_loc if x)
+    else:
+        location = str(_first(item, "location", "locations_derived", "allLocations", "cities_derived") or "")
+    location = location.strip()[:160]
     country = _country(item, location)
-    url = norm_url(_first(item, "url", "jobUrl", "link"))
-    apply_url = _first(item, "applyUrl", "apply_url") or _first(item, "url", "jobUrl")
+    def _pick_url(*vals):
+        for v in vals:
+            if isinstance(v, str) and v.strip() and "cloudgateway-apply" not in v:
+                return v.strip()
+        return ""
+
+    url = norm_url(_pick_url(item.get("url"), item.get("jobUrl"), item.get("link"), item.get("portalUrl"),
+                             item.get("applyUrl"), item.get("apply_url"), item.get("companyApplyUrl")))
+    apply_url = _pick_url(item.get("companyApplyUrl"), item.get("portalUrl"), item.get("applyUrl"),
+                          item.get("apply_url"), item.get("url"), item.get("jobUrl"), item.get("link"))
     smin = _first(item, "salaryMin", "ai_salary_min_value")
     smax = _first(item, "salaryMax", "ai_salary_max_value")
-    exp_min, exp_max = _experience(desc)
-    skills = _skills_in(desc)
+    raw_sal = item.get("salary")
+    sal_text = ""
+    if isinstance(raw_sal, dict):
+        smin = smin if smin is not None else raw_sal.get("min")
+        smax = smax if smax is not None else raw_sal.get("max")
+        sal_text = str(raw_sal.get("label") or raw_sal.get("text") or "")
+    else:
+        sal_text = str(_first(item, "salaryText", "salary") or "")
+    raw_exp = item.get("experience")
+    exp_min, exp_max = None, None
+    if isinstance(raw_exp, dict):
+        exp_min, exp_max = raw_exp.get("min"), raw_exp.get("max")
+    elif isinstance(raw_exp, str) and raw_exp.strip():
+        exp_min, exp_max = _experience(raw_exp)
+    if exp_min is None and item.get("minimumExperience") not in (None, ""):
+        try:
+            exp_min = float(item["minimumExperience"])
+        except (TypeError, ValueError):
+            pass
+    if exp_max is None and item.get("maximumExperience") not in (None, ""):
+        try:
+            exp_max = float(item["maximumExperience"])
+        except (TypeError, ValueError):
+            pass
+    if exp_min is None and exp_max is None and isinstance(item.get("experienceText"), str):
+        exp_min, exp_max = _experience(item["experienceText"])
+    if exp_min is None and exp_max is None:
+        exp_min, exp_max = _experience(desc)
+    exp_min = float(exp_min) if isinstance(exp_min, (int, float)) else None
+    exp_max = float(exp_max) if isinstance(exp_max, (int, float)) else None
+    tag_skills: List[str] = []
+    for sk_key in ("skills", "ai_key_skills", "ai_keywords"):
+        raw_sk = item.get(sk_key)
+        if isinstance(raw_sk, list):
+            tag_skills.extend(str(x).strip().lower() for x in raw_sk if isinstance(x, str) and x.strip())
+    skills = list(dict.fromkeys(tag_skills + _skills_in(desc)))[:20]
     out = {
         "title": title, "company": company, "description": desc, "location": location,
         "city": location.split(",")[0].strip()[:60] if location else "", "country": country,
         "region": "India" if ("india" in f"{country} {location}".lower()) else ("International" if (country or location) else None),
-        "work_mode": _work_mode(item), "employment_type": _employment(item),
+        "work_mode": _work_mode(item) or ("Hybrid" if "hybrid" in location.lower() else "Remote" if "remote" in location.lower() else None), "employment_type": _employment(item),
         "salary_min": float(smin) if isinstance(smin, (int, float)) else None,
         "salary_max": float(smax) if isinstance(smax, (int, float)) else None,
-        "currency": _first(item, "salaryCurrency", "ai_salary_currency"),
-        "salary_range": str(_first(item, "salaryText", "salary") or "")[:120] if not isinstance(item.get("salary"), dict) else "",
+        "currency": _first(item, "salaryCurrency", "ai_salary_currency") or (raw_sal.get("currency") if isinstance(raw_sal, dict) else None),
+        "salary_range": sal_text[:120],
         "required_skills": ", ".join(skills), "experience_min": exp_min, "experience_max": exp_max,
         "application_link": apply_url if isinstance(apply_url, str) else "", "source_link": url or "",
-        "original_url": url, "original_posted_at": _date(_first(item, "postedAt", "date_posted", "datePosted", "publishedAt")),
+        "original_url": url, "original_posted_at": _date(_first(item, "postedAt", "date_posted", "datePosted", "publishedAt", "createdDate")),
         "application_deadline": _date(_first(item, "applicationDeadline", "date_valid_through")) or "",
         "external_id": str(_first(item, "jobId", "id", "internalJobId") or "")[:80],
-        "closed_at_source": str(item.get("changeType") or "").lower() == "closed",
+        "closed_at_source": str(item.get("changeType") or "").lower() in ("closed", "expired"),
         "board": " ".join(str(item.get(k) or "") for k in ("companyBoardUrl", "companyToken", "company", "organization",
                                                            "companyName", "companyUrl")).lower(),
     }
@@ -358,8 +449,13 @@ class SettingsReq(BaseModel):
     personal_free_jobs: int = 5
     personal_paid_jobs: int = 10
     personal_daily_cap_usd: float = 2.0
-    personal_db_threshold: int = 10
+    personal_db_threshold: int = 5
     personal_max_parallel: int = 5
+    fantastic_enabled: bool = True
+    naukri_enabled: bool = False
+    naukri_actor_id: str = ""
+    llm_rerank_enabled: bool = True
+    personal_min_score: int = 50
 
 
 class RunReq(BaseModel):
@@ -435,9 +531,42 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
             if searches:
                 out.update(startUrls=url_items(searches), maxRowsPerUrl=max(1, limit // len(searches)))
             return out
-        if actor_id == "fantastic-jobs/career-site-job-listing-api":
-            return {"organizationSearch": [x["name"] for x in srcs], "titleSearch": keywords, "locationSearch": locations,
-                    "limit": s["max_items_per_run"], "timeRange": "7d", "descriptionType": "text"}
+        if actor_id == FANTASTIC_ACTOR:
+            days = s["posted_within_days"]
+            time_range = "24h" if days <= 1 else "7d" if days <= 7 else "6m"
+            payload: Dict[str, Any] = {
+                "titleSearch": keywords,
+                "locationSearch": locations,
+                "limit": srcs[0].get("max_items") or s["max_items_per_run"],
+                "timeRange": time_range,
+                "descriptionType": "text",
+            }
+            # Only pass organizationSearch for real named Employer career pages, never for personal/demand labels.
+            orgs = [x["name"] for x in srcs
+                    if x.get("source_type") == "Employer career page" and x.get("url") and not x.get("hidden")]
+            if orgs:
+                payload["organizationSearch"] = orgs
+            return payload
+        naukri_id = (s.get("naukri_actor_id") or "").strip()
+        if actor_id == NAUKRI_ACTOR:
+            # blackfalcondata/naukri-jobs-feed expects searchQueries + maxResults + freshness + sortBy + descriptionFormat.
+            days = s["posted_within_days"]
+            queries = [f"{kw} {loc}".strip() for kw in keywords for loc in (locations or ["India"]) if kw]
+            return {
+                "searchQueries": queries[:6] or keywords,
+                "maxResults": srcs[0].get("max_items") or s["max_items_per_run"],
+                "freshness": int(days),
+                "sortBy": "date",
+                "descriptionFormat": "all",
+                "proxyConfiguration": {"useApifyProxy": True},
+            }
+        if (naukri_id and actor_id == naukri_id) or "naukri" in (actor_id or "").lower():
+            return {
+                "keywords": keywords,
+                "locations": locations,
+                "maxItems": srcs[0].get("max_items") or s["max_items_per_run"],
+                "postedWithinDays": s["posted_within_days"],
+            }
         return {"companies": [x["url"] for x in srcs], "keywords": keywords, "locations": locations,
                 "maxItems": s["max_items_per_run"], "maxItemsPerCompany": s["max_items_per_company"],
                 "postedWithinDays": s["posted_within_days"], "includeDescription": True, "onlyNewOrChanged": True,
@@ -540,7 +669,8 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
                 limit = max([s["max_items_per_run"]] + [x.get("max_items") or 0 for x in srcs])
                 items = await apify("GET", f"/datasets/{doc['dataset_id']}/items",
                                     params={"clean": "true", "limit": limit + 50, "format": "json"})
-                summary = await import_items(items if isinstance(items, list) else [], srcs, run_id)
+                summary = await import_items(items if isinstance(items, list) else [], srcs, run_id,
+                                             source_provider=provider_for_actor(doc.get("actor_id"), s))
             ok = status == "SUCCEEDED"
             await db.apify_runs.update_one({"run_id": run_id}, {"$set": {
                 "status": status, "processed": True, "finalizing_until": None, "finished_at": run.get("finishedAt") or now_iso(),
@@ -581,7 +711,9 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
                 return x
         return srcs[0]
 
-    async def import_items(items: List[dict], srcs: List[dict], run_id: str, via: str = "apify") -> dict:
+    async def import_items(items: List[dict], srcs: List[dict], run_id: str, via: str = "apify",
+                           source_provider: Optional[str] = None) -> dict:
+        provider = source_provider or ("jooble" if via == "jooble" else via)
         summary = {"items": len(items), "created": 0, "updated": 0, "changed_at_source": 0, "closed": 0, "duplicates": 0,
                    "flagged": 0, "skipped": 0}
         rows = [(it, normalise(it)) for it in items if isinstance(it, dict)]
@@ -650,11 +782,15 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
             doc = {**fields, "job_id": jid, "status": "Draft", "verification_status": "Pending Verification",
                    "review_status": "new_import", "flags": flags, "duplicate_of": dup["job_id"] if dup else None,
                    "content_hash": n["content_hash"], "source_id": src["source_id"], "source_name": src["name"],
-                   "job_source": "Approved external job feed / API", "imported_via": via, "last_import_run": run_id,
+                   "job_source": "Approved external job feed / API", "imported_via": via,
+                   "source_provider": provider, "full_description": len(n.get("description") or "") >= 200,
+                   "last_import_run": run_id,
                    "industry_category": src.get("category") or None, "industry": src.get("category") or "",
                    "featured": False, "views": 0, "saves": 0, "apply_clicks": 0, "date_added": now_iso(),
                    "date_received": today, "imported_at": now_iso(), "last_seen_at": now_iso(), "last_updated": now_iso(),
-                   "date_published": None, "expiry_date": n["application_deadline"] or "", "verification_score": 0,
+                   "date_published": None,
+                   "expiry_date": default_expiry_date(n.get("original_posted_at"), n.get("application_deadline"), now().date()),
+                   "verification_score": 0,
                    "admin_notes": "", "recruiter_name": "", "recruiter_email": "", "key_responsibilities": "",
                    "preferred_skills": "", "designation": n["title"]}
             ops.append(UpdateOne({"original_url": n["original_url"]}, {"$setOnInsert": doc}, upsert=True))
@@ -849,7 +985,8 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
                                                          "usd": {"$sum": {"$ifNull": ["$cost_usd", "$cost_cap_usd"]}}}}]).to_list(1)
         out = {"runs": agg[0]["runs"], "spend_usd": round(agg[0]["usd"], 4)} if agg else {"runs": 0, "spend_usd": 0.0}
         return {**out, "jooble_configured": bool(jooble.api_key()), "jooble_used": await jooble.usage(db, now().astimezone(ist).date().isoformat()),
-                "jooble_limit": jooble.DAILY_LIMIT}
+                "jooble_limit": jooble.DAILY_LIMIT,
+                "llm_configured": resume_ai.llm_configured(), "llm_provider": resume_ai.provider_name()}
 
     @r.get("/admin/apify/overview")
     async def overview(admin=Depends(require_admin)):
@@ -897,6 +1034,13 @@ def build_router(db, require_admin, audit_log, now_iso, bg, sm_helpers):
         if not 1 <= d["demand_max_pairs"] <= 100 or not 1 <= d["demand_min_candidates"] <= 50 \
                 or not 1 <= d["demand_jobs_per_pair"] <= 50:
             raise HTTPException(400, "Demand search: 1–100 searches, 1–50 candidates per search and 1–50 jobs per search")
+        d["naukri_actor_id"] = (d.get("naukri_actor_id") or "").strip()
+        if d["naukri_actor_id"] and not re.match(r"^[\w.-]+/[\w.-]+$", d["naukri_actor_id"]):
+            raise HTTPException(400, "Naukri Actor must look like username/actor-name")
+        if d["naukri_enabled"] and not d["naukri_actor_id"]:
+            raise HTTPException(400, "Enter a Naukri Actor ID before enabling Naukri search")
+        if not 0 <= int(d.get("personal_min_score", 50)) <= 100:
+            raise HTTPException(400, "Minimum match score must be 0–100")
         d["default_keywords"], d["default_locations"] = clean_list(d["default_keywords"]), clean_list(d["default_locations"])
         await db.app_settings.update_one({"key": "apify"}, {"$set": {"key": "apify", **d}}, upsert=True)
         await audit_log(admin, "update_apify_settings", "settings", "apify", d)

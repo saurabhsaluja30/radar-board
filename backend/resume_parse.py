@@ -7,6 +7,18 @@ from datetime import date
 from typing import Dict, List, Optional, Tuple
 
 from smartmatch import NOTICE_DAYS, norm_skill
+from locations import city_names
+
+# Bare cities / work modes must never be mistaken for job titles in 2-line resume headers.
+_NON_TITLE_LOCS = {c.lower() for c in city_names()} | {
+    "new delhi", "bengaluru", "gurugram", "bombay", "calcutta", "madras", "secunderabad",
+    "trivandrum", "cochin", "ernakulam", "baroda", "vizag", "mysuru", "panaji", "mangaluru",
+    "mohali", "panchkula", "greater noida", "virtual", "remote", "hybrid", "onsite", "on-site",
+    "work from home", "wfh", "india", "pan india", "anywhere",
+}
+_PROTECTED_SLASH = {"ci/cd": "ci__cd", "tcp/ip": "tcp__ip", "ui/ux": "ui__ux", "pl/sql": "pl__sql",
+                    "stress/load": "stress__load", "r/d": "r__d", "a/b": "a__b"}
+_GENERIC_INST = re.compile(r"^(?:the\s+)?(?:institute|college|school|university)\s+of\b", re.I)
 
 # Industry buckets match the app's INDUSTRIES list (frontend/src/lib/constants.js, demand.py).
 SKILLS: Dict[str, List[str]] = {
@@ -14,19 +26,30 @@ SKILLS: Dict[str, List[str]] = {
                   "fastapi", "spring", "c#", ".net", "c++", "php", "go", "kotlin", "swift", "sql", "mysql", "postgresql",
                   "mongodb", "oracle", "aws", "azure", "gcp", "docker", "kubernetes", "linux", "git", "html", "css",
                   "rest api", "microservices", "machine learning", "data analysis", "power bi", "tableau", "etl",
-                  "selenium", "devops", "ci/cd", "terraform"],
+                  "selenium", "devops", "ci/cd", "terraform",
+                  # QA / SDET / Test Automation
+                  "pytest", "robot framework", "unittest", "playwright", "cypress", "appium", "jmeter", "testng",
+                  "cucumber", "bdd", "api testing", "automation testing", "manual testing", "load testing",
+                  "stress testing", "performance testing", "regression testing", "integration testing", "unit testing",
+                  "blackbox testing", "whitebox testing", "sdet", "fix protocol",
+                  # Infra / Data / Systems
+                  "ansible", "jenkins", "github actions", "gitlab ci", "shell scripting", "bash", "numpy", "pandas",
+                  "seaborn", "socket programming", "multithreading", "prometheus", "grafana", "tcp/ip"],
     "functional": ["recruiting", "talent acquisition", "onboarding", "payroll", "employee relations", "hr operations",
+                   "hrbp", "statutory compliance", "posh",
                    "performance management", "compensation", "accounting", "accounts payable", "accounts receivable",
-                   "financial analysis", "budgeting", "taxation", "gst", "audit", "reconciliation", "bookkeeping",
+                   "financial analysis", "budgeting", "taxation", "gst", "tds", "audit", "reconciliation", "bookkeeping",
+                   "balance sheet", "accounts finalization", "mis reporting",
                    "customer service", "customer experience", "customer support", "voice process", "non-voice process",
                    "chat support", "escalation management", "sales", "business development", "lead generation",
+                   "inside sales", "key account management", "channel sales",
                    "account management", "negotiation", "project management", "stakeholder management",
                    "ticketing", "reservations", "fare calculation", "visa processing", "tour planning",
                    "travel operations", "hotel booking", "team management", "communication"],
     "tools": ["sabre", "amadeus", "galileo", "worldspan", "excel", "microsoft office", "tally", "sap", "quickbooks",
               "zoho", "salesforce", "hubspot", "jira", "confluence", "workday", "successfactors", "naukri recruiter",
               "linkedin recruiter", "zendesk", "freshdesk", "servicenow", "ms dynamics", "oracle financials",
-              "google workspace", "slack"],
+              "google workspace", "slack", "postman", "rest assured"],
 }
 CERT_PAT = re.compile(r"\b(?:certified|certification|certificate)\b|\b(?:PMP|CPA|CFA|ACCA|SHRM|CIPD|ITIL|CCNA|CISSP|"
                       r"AWS Certified|Azure Fundamentals|Six Sigma|IATA|PRINCE2|Scrum Master|CSM)\b", re.I)
@@ -129,6 +152,39 @@ def _find_terms(text: str, terms: List[str]) -> List[str]:
     return list(dict.fromkeys(found))
 
 
+def _is_non_title(s: Optional[str]) -> bool:
+    if not s:
+        return True
+    n = " ".join(str(s).lower().split()).strip(" ,.-|•")
+    if not n or n in _NON_TITLE_LOCS:
+        return True
+    parts = [p.strip() for p in re.split(r"[,/|]", n) if p.strip()]
+    return bool(parts) and all(p in _NON_TITLE_LOCS for p in parts)
+
+
+def _looks_like_company(s: str) -> bool:
+    up = s.strip()
+    if re.search(r"\b(?:group|corp|inc|ltd|llp|pvt|limited|bank|technologies|solutions|systems|services|"
+                 r"consulting|deloitte|accenture|infosys|tcs|wipro|ubs|suisse|macquarie|microsoft|google|"
+                 r"amazon|meta|apple|goldman|jpmorgan|barclays|hsbc|citi)\b|\(acquired\b", up, re.I):
+        return True
+    letters = [c for c in up if c.isalpha()]
+    return len(letters) >= 4 and sum(c.isupper() for c in letters) / len(letters) >= 0.85
+
+
+def _parse_header_line(ln: str) -> Tuple[Optional[str], Optional[str]]:
+    """Split a 'COMPANY | Title' or 'Title | COMPANY' header line."""
+    parts = [p.strip() for p in re.split(r"\s+\|\s+|\s+at\s+", ln) if p.strip()]
+    if len(parts) < 2:
+        return (None, None)
+    a, b = parts[0], parts[1]
+    if _looks_like_company(a) and not _looks_like_company(b):
+        return b[:80], a[:80]
+    if _looks_like_company(b) and not _looks_like_company(a):
+        return a[:80], b[:80]
+    return b[:80], a[:80]
+
+
 def _employment(lines: List[str]) -> List[dict]:
     jobs = []
     for i, ln in enumerate(lines):
@@ -139,12 +195,35 @@ def _employment(lines: List[str]) -> List[dict]:
         if not start or not end or _months(end) < _months(start):
             continue
         rest = _clean_line(RANGE_PAT.sub("", ln))
-        if not rest and i > 0:
-            rest = _clean_line(lines[i - 1])
-        parts = [p.strip() for p in re.split(r"\s+\|\s+|\s+at\s+|\s*,\s*|\s+-\s+|\s+–\s+", rest) if p.strip()]
-        title = parts[0][:80] if parts else None
-        company = parts[1][:80] if len(parts) > 1 else None
-        if title and SECTION_HEADS.match(title):
+        title, company = None, None
+        # 2-line layout: "MACQUARIE GROUP | Executive - Software Engineer in Test" above "Jul 2025 - Present | Gurugram"
+        if (not rest or _is_non_title(rest)) and i > 0:
+            header_lines = []
+            j = i - 1
+            while j >= 0 and len(header_lines) < 2:
+                prev = _clean_line(lines[j])
+                if not prev or SECTION_HEADS.match(prev) or prev.startswith("•") or RANGE_PAT.search(prev):
+                    break
+                header_lines.insert(0, prev)
+                if "|" in prev or " at " in prev.lower():
+                    break
+                j -= 1
+            header = " ".join(header_lines).strip()
+            if header:
+                if "|" in header or re.search(r"\s+at\s+", header, re.I):
+                    title, company = _parse_header_line(header)
+                elif not _is_non_title(header):
+                    title = header[:80]
+        else:
+            if "|" in rest or re.search(r"\s+at\s+", rest, re.I):
+                title, company = _parse_header_line(rest)
+            else:
+                parts = [p.strip() for p in re.split(r"\s*,\s*|\s+-\s+|\s+–\s+", rest) if p.strip()]
+                title = parts[0][:80] if parts else None
+                company = parts[1][:80] if len(parts) > 1 else None
+        if title and (SECTION_HEADS.match(title) or _is_non_title(title)):
+            continue
+        if not title:
             continue
         jobs.append({"title": title, "company": company, "start": f"{start[0]}-{start[1]:02d}",
                      "end": "Present" if re.match(r"present|current|now|till", m.group(2), re.I) else f"{end[0]}-{end[1]:02d}",
@@ -293,6 +372,90 @@ def _preferred(text: str, labels: str, max_words: int) -> List[str]:
     return list(dict.fromkeys(out))[:10]
 
 
+def _split_skill_line(ln: str) -> List[str]:
+    """Split a resume Skills bullet without breaking tokens like CI/CD, TCP/IP, UI/UX or C++."""
+    s = re.sub(r"^(?:scripting|api testing|tools?|languages?|frameworks?)\s*[-–:]\s*", "", ln, flags=re.I)
+    s = re.sub(r"^[^:]{1,25}:\s*", "", s)
+    low_map = {}
+    for k, ph in _PROTECTED_SLASH.items():
+        if re.search(re.escape(k), s, re.I):
+            s = re.sub(re.escape(k), ph, s, flags=re.I)
+            low_map[ph] = k
+    parts = []
+    for raw in re.split(r"[,;•|]", s):
+        if "/" in raw and len(raw.split("/")) == 2 and all(len(p.strip().split()) <= 2 for p in raw.split("/")):
+            parts.extend(raw.split("/"))
+        else:
+            parts.append(raw)
+    out = []
+    for item in parts:
+        for ph, orig in low_map.items():
+            item = item.replace(ph, orig)
+        item = _clean_line(item)
+        if item.lower() in ("ci", "cd", "ip", "tcp", "udp", "stress") and any(x in ln.lower() for x in ("ci/cd", "tcp/ip", "stress/load")):
+            continue
+        if 1 < len(item) <= 40 and not re.search(r"\d{4}|\d\s*(?:days?|months?|years?|yrs?|lpa|lakhs?|k)\b", item, re.I):
+            out.append(norm_skill(item))
+    return out
+
+
+def rank_core_skills(skills: List[str], summary_text: str, current_role_text: str, full_text: str) -> List[str]:
+    """Rank extracted skills by prominence (Summary & Current Role weighted 3x, total mentions 1x)."""
+    sum_l, cur_l, full_l = (summary_text or "").lower(), (current_role_text or "").lower(), (full_text or "").lower()
+    scored = []
+    for idx, sk in enumerate(skills):
+        pat = re.escape(sk.lower())
+        hits_all = len(re.findall(rf"(?<![a-z0-9]){pat}(?![a-z0-9])", full_l))
+        hits_sum = len(re.findall(rf"(?<![a-z0-9]){pat}(?![a-z0-9])", sum_l))
+        hits_cur = len(re.findall(rf"(?<![a-z0-9]){pat}(?![a-z0-9])", cur_l))
+        # Also catch compact spellings like "robotframework" for "robot framework".
+        if " " in sk:
+            compact = re.escape(sk.lower().replace(" ", ""))
+            hits_all += len(re.findall(rf"(?<![a-z0-9]){compact}(?![a-z0-9])", full_l))
+            hits_sum += len(re.findall(rf"(?<![a-z0-9]){compact}(?![a-z0-9])", sum_l))
+        score = 3 * hits_sum + 3 * hits_cur + hits_all
+        scored.append((-score, idx, sk))
+    scored.sort()
+    return [sk for _, _, sk in scored]
+
+
+_SUMMARY_ROLE_PAT = re.compile(
+    r"\b((?:senior|sr\.?|lead|principal|staff|junior|jr\.?|associate)?\s*"
+    r"(?:software development engineer in test|software engineer in test|sdet|"
+    r"qa automation engineer|test automation engineer|automation test engineer|qa engineer|quality engineer|"
+    r"data analyst|business analyst|data engineer|data scientist|software engineer|"
+    r"backend developer|frontend developer|full[- ]?stack developer|"
+    r"human resources manager|hr manager|hr business partner|hrbp|talent acquisition specialist|recruiter|"
+    r"senior accountant|chartered accountant|financial analyst|accountant|"
+    r"business development manager|sales manager|account executive|"
+    r"travel consultant|ticketing executive|operations manager)(?:\s*\((?:sdet|hrbp|qa)\))?)",
+    re.I,
+)
+
+
+def _summary_titles(summary_text: str) -> List[str]:
+    found = []
+    for m in _SUMMARY_ROLE_PAT.finditer(summary_text or ""):
+        t = re.sub(r"\s*\([^)]*\)\s*", "", m.group(1)).strip()
+        t = " ".join(t.split())[:60]
+        if t and t.lower() not in {x.lower() for x in found}:
+            found.append(t)
+    return found[:4]
+
+
+def _full_institution(edu_lines: List[str]) -> Optional[str]:
+    for i, ln in enumerate(edu_lines):
+        m = INSTITUTION_PAT.search(ln)
+        if m:
+            val = _clean_line(m.group(0))
+            if _GENERIC_INST.match(val) and i > 0:
+                prev = _clean_line(edu_lines[i - 1])
+                if prev and not SECTION_HEADS.match(prev) and not re.search(r"\d|cgpa|b\.?tech|m\.?tech|bachelor|master", prev, re.I):
+                    val = f"{prev} {val}"
+            return val[:120]
+    return None
+
+
 def extract(text: str) -> dict:
     """Structured fields found in resume text. Keys with nothing found are omitted."""
     text = (text or "")[:60000]
@@ -315,7 +478,8 @@ def extract(text: str) -> dict:
     if loc:
         out["current_location"] = loc
 
-    jobs = _employment(sec.get("experience") or lines)
+    exp_lines = sec.get("experience") or lines
+    jobs = _employment(exp_lines)
     if jobs:
         jobs.sort(key=lambda j: -j["_e"])
         out["employment_history"] = [{k: v for k, v in j.items() if not k.startswith("_")} for j in jobs[:15]]
@@ -331,20 +495,21 @@ def extract(text: str) -> dict:
     if years is not None:
         out["total_experience"] = years
 
-    skills = _find_terms(text, SKILLS["technical"] + SKILLS["functional"])
-    tools = _find_terms(text, SKILLS["tools"])
-    # Free-text items listed under a Skills heading (comma or bullet separated) are kept too.
+    # Normalize compact spellings like "RobotFramework" so term matching finds "robot framework".
+    norm_text = re.sub(r"(?i)robotframework", "robot framework", text)
+    skills = _find_terms(norm_text, SKILLS["technical"] + SKILLS["functional"])
+    tools = _find_terms(norm_text, SKILLS["tools"])
     listed = []
-    for ln in sec.get("skills", [])[:20]:
+    for ln in sec.get("skills", [])[:30]:
         if DETAIL_LINE.match(ln):  # e.g. "Notice Period: 60 days" placed under the Skills heading
             continue
-        for item in re.split(r"[,;•|/]", re.sub(r"^[^:]{1,30}:", "", ln)):
-            item = _clean_line(item)
-            if 1 < len(item) <= 40 and not re.search(r"\d{4}|\d\s*(?:days?|months?|years?|yrs?|lpa|lakhs?|k)\b", item, re.I):
-                listed.append(norm_skill(item))
-    skills = list(dict.fromkeys(skills + [s for s in listed if s not in tools]))[:40]
+        listed.extend(_split_skill_line(ln))
+    skills = list(dict.fromkeys(skills + [s for s in listed if s not in tools]))[:45]
+    summary_text = "\n".join(sec.get("summary") or sec.get("profile") or sec.get("objective") or [])
+    cur_role_text = "\n".join(exp_lines[:10])
     if skills:
         out["skills"] = skills
+        out["core_skills"] = rank_core_skills(skills, summary_text, cur_role_text, norm_text)[:10]
     if tools:
         out["tools"] = tools
     certs = [_clean_line(ln)[:100] for ln in sec.get("certifications", [])[:10]]
@@ -358,14 +523,15 @@ def extract(text: str) -> dict:
     if inds:
         out["industry_experience"] = inds
 
-    edu_text = "\n".join(sec.get("education") or lines)
+    edu_lines = sec.get("education") or lines
+    edu_text = "\n".join(edu_lines)
     for label, pat in DEGREES:
         if re.search(pat, edu_text, re.I):
             out["highest_qualification"] = label
             break
-    inst = INSTITUTION_PAT.search(edu_text)
+    inst = _full_institution(edu_lines)
     if inst:
-        out["institution"] = _clean_line(inst.group(0))[:120]
+        out["institution"] = inst
 
     cur_ctc = _ctc(text, r"current\s+ctc|current\s+salary|present\s+ctc")
     if cur_ctc:
@@ -386,7 +552,13 @@ def extract(text: str) -> dict:
     edu = _education(sec)
     if edu:
         out["education"] = edu
-    titles = _preferred(text, TITLE_LABELS, 6) or ([out["current_designation"]] if out.get("current_designation") else [])
+    sum_titles = _summary_titles(summary_text)
+    titles = _preferred(text, TITLE_LABELS, 6)
+    if not titles:
+        titles = list(dict.fromkeys(
+            ([out["current_designation"]] if out.get("current_designation") and not _is_non_title(out["current_designation"]) else [])
+            + sum_titles
+        ))[:6]
     if titles:
         out["preferred_titles"] = titles
     locs = _preferred(text, LOCATION_LABELS, 4) or ([out["current_location"]] if out.get("current_location") else [])

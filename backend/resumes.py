@@ -32,6 +32,7 @@ import storage
 from career import file_to_text
 from doctext import is_doc
 from resume_parse import extract, keywords
+import resume_ai
 from smartmatch import NOTICE_DAYS, norm_skill, profile_status
 from xlsx_export import build_xlsx, xlsx_response
 
@@ -129,10 +130,14 @@ def resume_profile(extracted: dict) -> dict:
     """What the CV adds to matching: skills, tools, certifications, designations (current and past), experience,
     industries and education. Stored on the user and merged in by SmartMatch."""
     ex = extracted or {}
-    hist = [h.get("title") for h in (ex.get("employment_history") or []) if isinstance(h, dict) and h.get("title")]
+    hist = [h.get("title") for h in (ex.get("employment_history") or [])
+            if isinstance(h, dict) and h.get("title") and not resume_ai.is_city_or_mode(h["title"])]
+    cur_des = ex.get("current_designation")
+    if cur_des and resume_ai.is_city_or_mode(cur_des):
+        cur_des = None
     return {"skills": _as_list(ex.get("skills")), "tools": _as_list(ex.get("tools")),
             "certifications": _as_list(ex.get("certifications")),
-            "designations": list(dict.fromkeys([d for d in [ex.get("current_designation")] + hist if d])),
+            "designations": list(dict.fromkeys([d for d in [cur_des] + hist if d])),
             "total_experience": ex.get("total_experience"), "industry_experience": _as_list(ex.get("industry_experience")),
             "highest_qualification": ex.get("highest_qualification"), "education": ex.get("education") or []}
 
@@ -290,15 +295,20 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
             return admin
         return dep
 
-    async def refresh_user_resume_fields(uid: str):
+    async def refresh_user_resume_fields(uid: str, search_profile: Optional[dict] = None):
         cur = await db.candidate_resumes.find_one({"candidate_id": uid, "is_current": True, "status": {"$ne": "deleted"}},
-                                                  {"_id": 0, "uploaded_at": 1, "extracted": 1})
+                                                  {"_id": 0, "uploaded_at": 1, "extracted": 1, "search_profile": 1})
         ex = (cur or {}).get("extracted") or {}
+        sp = search_profile if search_profile is not None else (cur or {}).get("search_profile") or {}
         user = await db.users.find_one({"user_id": uid}, {"_id": 0, "password": 0}) or {}
-        await db.users.update_one({"user_id": uid}, {"$set": {
+        upd = {
             "has_resume": bool(cur), "resume_uploaded_at": (cur or {}).get("uploaded_at"),
             "resume_keywords": keywords(ex), "resume_profile": resume_profile(ex) if ex else {},
-            "resume_discrepancies": compare_profile_resume(user, ex) if ex else []}})
+            "resume_discrepancies": compare_profile_resume(user, ex) if ex else [],
+        }
+        if sp:
+            upd["resume_search_profile"] = sp
+        await db.users.update_one({"user_id": uid}, {"$set": upd})
 
     async def refresh_discrepancies(uid: str):
         """Recheck the profile against the current CV (after the candidate edits their profile)."""
@@ -329,12 +339,13 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
             data = storage.decrypt(storage.unwrap_key(rec), blob)
             text = await asyncio.to_thread(file_to_text, f"x.{rec['file_type']}", data)
             fields = await asyncio.to_thread(extract, text)
+            search_profile = await resume_ai.extract_search_profile(text, fields)
             res = await db.candidate_resumes.update_one(
                 {"resume_id": rec["resume_id"], "status": "processing"},
-                {"$set": {"status": "parsed", "extracted": fields, "parsed_at": now_iso(), "error": None, "lock_until": None,
-                          "text_chars": len(text), "raw_text": text[:RAW_TEXT_MAX]}})
+                {"$set": {"status": "parsed", "extracted": fields, "search_profile": search_profile, "parsed_at": now_iso(),
+                          "error": None, "lock_until": None, "text_chars": len(text), "raw_text": text[:RAW_TEXT_MAX]}})
             if res.modified_count and rec.get("is_current"):
-                await refresh_user_resume_fields(rec["candidate_id"])
+                await refresh_user_resume_fields(rec["candidate_id"], search_profile)
         except Exception as e:  # noqa: BLE001 - recorded on the record and retried by the cron
             msg = getattr(e, "detail", None) or f"{type(e).__name__}: {str(e)[:160]}"
             logger.warning(f"resume parse failed {rec['resume_id']}: {msg}")
@@ -369,6 +380,7 @@ def build_router(db, get_current_user, require_admin, audit_log, now_iso, bg, on
                 "conflicts": compare_profile_resume(user, (cur or {}).get("extracted") or {}) if cur else [],
                 "profile_values": {f: user.get(f) for f, _, _ in DISCREPANCY_FIELDS},
                 "talent_db_consent": user.get("talent_db_consent") is True,
+                "resume_search_profile": user.get("resume_search_profile") or None,
                 "uploads_enabled": s["uploads_enabled"], "max_mb": s["max_mb"]}
 
     @r.post("/resume/upload")

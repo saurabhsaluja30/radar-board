@@ -31,7 +31,9 @@ PARK = f"parked_T1_{UID}"
 # ---------------------------------------------------------------- crons.yml
 class TestCronsYaml:
     def test_crons_yaml_valid_for_platform(self):
-        data = yaml.safe_load(open("/app/.emergent/crons.yml"))
+        crons_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".emergent", "crons.yml")
+        with open(crons_path) as f:
+            data = yaml.safe_load(f)
         crons = data["crons"]
         assert len(crons) == 3
         allowed = {"name", "description", "cron", "timezone", "endpoint", "method", "enabled"}

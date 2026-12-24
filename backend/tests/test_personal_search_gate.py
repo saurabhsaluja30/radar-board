@@ -1,15 +1,21 @@
 # Personal ("Find jobs for me") search gate: enabled only when personal_search_enabled AND paid_runs_approved AND token.
 # Never POSTs /api/me/job-search (that would start a paid Apify run).
+import os
 import pytest
 import requests
 from envutil import env_value
 
 BASE_URL = env_value("REACT_APP_BACKEND_URL") or ""
 if not BASE_URL:
-    for line in open("/app/frontend/.env"):
-        if line.startswith("REACT_APP_BACKEND_URL="):
-            BASE_URL = line.split("=", 1)[1].strip()
+    fe_env = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend", ".env")
+    if os.path.exists(fe_env):
+        with open(fe_env) as f:
+            for line in f:
+                if line.startswith("REACT_APP_BACKEND_URL="):
+                    BASE_URL = line.split("=", 1)[1].strip()
 BASE_URL = BASE_URL.rstrip("/")
+if not BASE_URL:
+    pytest.skip("REACT_APP_BACKEND_URL not configured", allow_module_level=True)
 API = f"{BASE_URL}/api"
 
 

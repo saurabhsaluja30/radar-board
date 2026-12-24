@@ -108,8 +108,16 @@ function PersonalCard({ ov, onSaved }) {
   const save = async () => {
     setBusy(true);
     try {
-      await api("/admin/apify/settings", { method: "PUT", body: { ...s, personal_free_jobs: Number(s.personal_free_jobs), personal_paid_jobs: Number(s.personal_paid_jobs),
-        personal_daily_cap_usd: Number(s.personal_daily_cap_usd), personal_db_threshold: Number(s.personal_db_threshold), personal_max_parallel: Number(s.personal_max_parallel) } });
+      await api("/admin/apify/settings", { method: "PUT", body: {
+        ...s,
+        personal_free_jobs: Number(s.personal_free_jobs),
+        personal_paid_jobs: Number(s.personal_paid_jobs),
+        personal_daily_cap_usd: Number(s.personal_daily_cap_usd),
+        personal_db_threshold: Number(s.personal_db_threshold),
+        personal_max_parallel: Number(s.personal_max_parallel),
+        personal_min_score: Number(s.personal_min_score ?? 50),
+        naukri_actor_id: String(s.naukri_actor_id || "").trim(),
+      } });
       notify(s.personal_search_enabled ? "Candidate job search is on" : "Candidate job search is off", "success");
       onSaved();
     } catch (e) {
@@ -122,22 +130,37 @@ function PersonalCard({ ov, onSaved }) {
   return (
     <Card className="space-y-4" data-testid="personal-card">
       <div><p className="h-sec">Candidate job search ("Find jobs for me")</p>
-        <p className="text-xs text-gray-500">Candidates get one live search a day (Jooble first, then LinkedIn) for their own titles, CV skills and city, only when they have fewer good matches than the threshold. Searches for the same title, city and seniority on the same day are shared. Today: {t.runs} search{t.runs === 1 ? "" : "es"}, {usd(t.spend_usd)} of {usd(s.personal_daily_cap_usd)}.</p>
-        <p className="mt-2 inline-block rounded-lg bg-brand-mist px-3 py-1.5 text-xs font-semibold text-gray-700" data-testid="personal-jooble-usage">{t.jooble_configured
-          ? `Jooble is searched first (free, CV titles + skills): ${t.jooble_used} of ${t.jooble_limit} requests used today. Once they run out or Jooble finds nothing new, LinkedIn on Apify is used.`
-          : "Jooble isn't set up, so every search uses LinkedIn on Apify."}</p></div>
+        <p className="text-xs text-gray-500">Hybrid pool + live search (Fantastic.jobs ATS → LinkedIn → optional Naukri; Jooble only as gated last-resort fallback). Searches up to 2 preferred cities + Remote with hard accuracy gates and live-link checks. Today: {t.runs} search{t.runs === 1 ? "" : "es"}, {usd(t.spend_usd)} of {usd(s.personal_daily_cap_usd)}.</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <p className="rounded-lg bg-brand-mist px-3 py-1.5 text-xs font-semibold text-gray-700" data-testid="personal-jooble-usage">{t.jooble_configured
+            ? `Jooble fallback: ${t.jooble_used} of ${t.jooble_limit} requests used today.`
+            : "Jooble fallback not configured."}</p>
+          <p className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${t.llm_configured ? "bg-emerald-50 text-emerald-800" : "bg-amber-50 text-amber-800"}`} data-testid="personal-llm-status">{t.llm_configured
+            ? `AI resume parsing & rerank active (${t.llm_provider || "LLM"}).`
+            : "AI LLM key not set — using fixed regex fallback."}</p>
+        </div></div>
       <label className="flex items-center justify-between rounded-xl bg-brand-mist p-4 text-sm font-semibold">Let candidates search for jobs
         <Switch checked={!!s.personal_search_enabled} onChange={set("personal_search_enabled")} data-testid="personal-enabled" /></label>
+      <div className="grid gap-3 md:grid-cols-3">
+        <label className="flex items-center justify-between rounded-xl border border-gray-200 p-3 text-sm font-semibold">Fantastic.jobs (ATS direct)
+          <Switch checked={s.fantastic_enabled !== false} onChange={set("fantastic_enabled")} data-testid="personal-fantastic" /></label>
+        <label className="flex items-center justify-between rounded-xl border border-gray-200 p-3 text-sm font-semibold">Naukri Actor (optional)
+          <Switch checked={!!s.naukri_enabled} onChange={set("naukri_enabled")} data-testid="personal-naukri" /></label>
+        <label className="flex items-center justify-between rounded-xl border border-gray-200 p-3 text-sm font-semibold">AI rerank top 20 matches
+          <Switch checked={s.llm_rerank_enabled !== false} onChange={set("llm_rerank_enabled")} data-testid="personal-rerank" /></label>
+      </div>
+      <Input label="Naukri Apify Actor ID (optional, e.g. username/naukri-scraper)" placeholder="Leave empty until tested" value={String(s.naukri_actor_id || "")} onChange={set("naukri_actor_id")} data-testid="personal-naukri-actor" />
       {ov.settings.personal_search_enabled && !t.jooble_configured && (!ov.settings.paid_runs_approved || !ov.token_configured) ? (
         <p className="rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-800" data-testid="personal-blocked">
           Candidates can't search yet: {!ov.token_configured ? "the Apify token isn't set" : "turn on \"Approve paid Apify runs\" in the settings below and save"}.
         </p>
       ) : null}
-      <div className="grid gap-3 md:grid-cols-5">
+      <div className="grid gap-3 md:grid-cols-6">
         <Input label="Jobs a day (free)" inputMode="numeric" value={String(s.personal_free_jobs)} onChange={set("personal_free_jobs")} data-testid="personal-free" />
         <Input label="Jobs a day (members)" inputMode="numeric" value={String(s.personal_paid_jobs)} onChange={set("personal_paid_jobs")} data-testid="personal-paid" />
         <Input label="Daily cap (USD)" inputMode="decimal" value={String(s.personal_daily_cap_usd)} onChange={set("personal_daily_cap_usd")} data-testid="personal-cap" />
         <Input label="Skip if matches ≥" inputMode="numeric" value={String(s.personal_db_threshold)} onChange={set("personal_db_threshold")} />
+        <Input label="Min match score" inputMode="numeric" value={String(s.personal_min_score ?? 50)} onChange={set("personal_min_score")} data-testid="personal-min-score" />
         <Input label="Searches at once" inputMode="numeric" value={String(s.personal_max_parallel)} onChange={set("personal_max_parallel")} />
       </div>
       <Button title="Save candidate search" loading={busy} onClick={save} data-testid="personal-save" />

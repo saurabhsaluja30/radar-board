@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Briefcase, CheckCircle2, ChevronRight, Circle, CreditCard, FileText, HelpCircle, Info, LayoutGrid, LogOut, Mail, ShieldCheck, Sparkles, UserCog } from "lucide-react";
@@ -139,7 +139,7 @@ export function Plans() {
   const { user, refresh } = useAuth();
   const { data: launch } = useLaunchOffer();
   const { data } = useQuery({ queryKey: ["plans"], queryFn: () => api("/plans", { auth: false }) });
-  const plans = data?.plans || [];
+  const plans = useMemo(() => data?.plans || [], [data]);
   const gateway = data?.payments?.gateway;
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(false);

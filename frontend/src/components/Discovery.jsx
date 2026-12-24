@@ -274,6 +274,14 @@ export function LocationBar({ locations, onSave }) {
   );
 }
 
+const SOURCE_LABELS = {
+  fantastic_jobs: "Employer ATS",
+  apify_linkedin: "LinkedIn",
+  apify_naukri: "Naukri",
+  jooble: "Jooble",
+  apify: "Job feed",
+};
+
 // "Find jobs for me": one live search a day, run in the background. The server allows only one search at a time
 // per candidate, so repeated clicks just return the current status. Shown only once discovery is unlocked.
 export function FindJobs({ search, onChange, onShow }) {
@@ -288,7 +296,7 @@ export function FindJobs({ search, onChange, onShow }) {
       const res = await api("/me/job-search", { method: "POST" });
       if (res.mode === "database") notify(`You already have ${res.matches} good matches below — no new search needed today.`, "success");
       else if (res.status === "done") notify("New jobs added to 'Found for you'.", "success");
-      else if (res.delivered_today) notify(`${res.delivered_today} jobs added to 'Found for you'. Looking on LinkedIn for more.`, "success");
+      else if (res.delivered_today) notify(`${res.delivered_today} jobs added to 'Found for you'. Checking more sources…`, "success");
       else notify("Searching for jobs for you. We'll notify you when they're ready.", "success");
       onChange?.();
     } catch (e) {
@@ -300,22 +308,48 @@ export function FindJobs({ search, onChange, onShow }) {
   };
   const reset = new Date(search.next_reset_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const found = search.jobs || [];
+  const srcLabel = SOURCE_LABELS[search.searching_for?.source] || "";
   return (
-    <Card className="mb-6 flex flex-wrap items-center justify-between gap-4" data-testid="find-jobs">
-      <div>
-        <p className="font-extrabold">Find new jobs for me</p>
-        <p className="text-sm text-gray-500">
-          {running && search.delivered_today ? `${search.delivered_today} job${search.delivered_today === 1 ? "" : "s"} found so far — looking on LinkedIn for more… this usually takes a few minutes.`
-            : running ? `Searching${search.searching_for ? ` for ${search.searching_for.title} in ${search.searching_for.city}` : ""}… this usually takes a minute.`
-            : done ? `Today's search found ${search.delivered_today} job${search.delivered_today === 1 ? "" : "s"} for you. Next search after ${reset}.`
-            : `We search using the job titles in your profile and CV, then rank results against your CV — up to ${search.limit} new jobs a day${search.is_member ? "" : " (members get more)"}. Resets at ${reset}.`}
-        </p>
+    <Card className="mb-6 space-y-4" data-testid="find-jobs">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="font-extrabold">Find new jobs for me</p>
+          <p className="text-sm text-gray-500">
+            {running && search.delivered_today ? `${search.delivered_today} verified job${search.delivered_today === 1 ? "" : "s"} found so far — checking more sources… this usually takes a few minutes.`
+              : running ? `Searching${srcLabel ? ` ${srcLabel}` : ""}${search.searching_for ? ` for ${search.searching_for.title} in ${search.searching_for.city}` : ""}… this usually takes a minute.`
+              : done ? `Today's search found ${search.delivered_today} matching job${search.delivered_today === 1 ? "" : "s"} for you. Next search after ${reset}.`
+              : `We search direct employer career sites and LinkedIn using your profile & CV, verify live links, and rank the best matches — up to ${search.limit} new jobs a day${search.is_member ? "" : " (members get more)"}. Resets at ${reset}.`}
+          </p>
+        </div>
+        <div className="flex gap-2">
+          {found.length && onShow ? <Button variant="outline" title={`Found for you (${found.length})`} onClick={onShow} data-testid="find-jobs-show" /> : null}
+          <Button title={running ? "Searching…" : done ? "Done for today" : "Find jobs for me"} icon={<Search className="h-4 w-4" />}
+            loading={busy} disabled={running || done || busy} onClick={start} data-testid="find-jobs-btn" />
+        </div>
       </div>
-      <div className="flex gap-2">
-        {found.length && onShow ? <Button variant="outline" title={`Found for you (${found.length})`} onClick={onShow} data-testid="find-jobs-show" /> : null}
-        <Button title={running ? "Searching…" : done ? "Done for today" : "Find jobs for me"} icon={<Search className="h-4 w-4" />}
-          loading={busy} disabled={running || done || busy} onClick={start} data-testid="find-jobs-btn" />
-      </div>
+      {found.length ? (
+        <div className="grid gap-2 border-t border-gray-100 pt-3 sm:grid-cols-2" data-testid="find-jobs-preview">
+          {found.slice(0, 4).map((j) => (
+            <div key={j.job_id} className="rounded-xl bg-brand-mist/70 p-3 text-sm" data-testid={`found-job-${j.job_id}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-gray-900">{j.title}</p>
+                <div className="flex flex-wrap gap-1">
+                  {j.source_provider ? (
+                    <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-brand" data-testid="found-job-source">
+                      {SOURCE_LABELS[j.source_provider] || j.source_provider}
+                    </span>
+                  ) : null}
+                  {j.full_description === false ? (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">Summary only</span>
+                  ) : null}
+                </div>
+              </div>
+              <p className="text-xs text-gray-600">{j.company}{j.location ? ` · ${j.location}` : ""}{j.match_score != null ? ` · ${j.match_score}% match` : ""}</p>
+              {j.match_reason ? <p className="mt-1 text-xs text-emerald-700" data-testid="found-job-reason">{j.match_reason}</p> : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
     </Card>
   );
 }

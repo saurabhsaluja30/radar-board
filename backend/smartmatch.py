@@ -54,12 +54,18 @@ TITLE_STOP = {"senior", "sr", "junior", "jr", "lead", "head", "chief", "assistan
               "executive", "exec", "manager", "mgr", "officer", "specialist", "associate", "i", "ii", "iii", "of", "and",
               "the", "&", "-", "/", "team", "staff", "principal", "level", "l1", "l2", "l3"}
 TITLE_SYNONYMS = {"hr": "human resources", "ta": "talent acquisition", "recruiter": "recruitment", "recruiting": "recruitment",
-                  "dev": "developer", "swe": "software engineer", "accounts": "accountant", "bde": "business development",
+                  "dev": "developer", "swe": "software engineer", "sde": "software development engineer",
+                  "sdet": "software development engineer test", "qa": "quality assurance", "qe": "quality engineer",
+                  "hrbp": "human resources business partner", "mis": "management information system",
+                  "rpa": "robotic process automation",
+                  "accounts": "accountant", "bde": "business development",
                   "bdm": "business development", "csr": "customer service", "cse": "customer service", "tele": "telecaller"}
 FAMILIES = {
+    "qa": {"sdet", "qa", "qe", "quality", "test", "testing", "tester", "automation", "playwright", "selenium", "pytest",
+           "verification", "assurance"},
     "hr": {"human", "resources", "talent", "acquisition", "recruitment", "hrbp", "people", "payroll", "generalist", "sourcing"},
     "finance": {"accountant", "accounting", "finance", "financial", "audit", "auditor", "tax", "taxation", "controller", "fp&a", "treasury", "billing"},
-    "it": {"developer", "engineer", "software", "programmer", "devops", "qa", "tester", "data", "architect", "stack", "frontend", "backend", "cloud"},
+    "it": {"developer", "engineer", "software", "programmer", "devops", "cloud", "data", "architect", "stack", "frontend", "backend"},
     "travel": {"travel", "tour", "tours", "ticketing", "reservation", "reservations", "hotel", "hospitality", "front", "guest", "visa", "holiday", "gds"},
     "cx": {"customer", "support", "service", "bpo", "call", "voice", "chat", "telecaller", "process", "helpdesk", "experience"},
     "sales": {"sales", "business", "development", "account", "key", "inside"},
@@ -102,7 +108,7 @@ CANDIDATE_MATCH_FIELDS = ("primary_skills", "secondary_skills", "tools", "certif
                           "industry_experience", "preferred_locations", "preferred_location", "preferred_country", "current_location",
                           "willing_to_relocate", "expected_ctc", "expected_ctc_currency", "preferred_work_mode", "notice_period",
                           "employment_type_pref", "profile_status", "suspended", "search_all_india", "include_remote",
-                          "resume_profile")
+                          "resume_profile", "resume_search_profile")
 JOB_MATCH_FIELDS = ("title", "designation", "required_skills", "preferred_skills", "experience_min", "experience_max",
                     "industry_category", "function", "location", "city", "country", "work_mode", "salary_min", "salary_max",
                     "currency", "status", "verification_status", "expiry_date", "qualifications", "mandatory_requirements",
@@ -221,15 +227,22 @@ def with_resume(c: dict) -> dict:
     """The candidate as SmartMatch sees them: profile fields plus what their CV adds (skills, tools,
     certifications, past designations, industries). Profile values always win; the CV only fills gaps or adds."""
     rp = c.get("resume_profile") or {}
-    if not rp:
+    rsp = c.get("resume_search_profile") or {}
+    if not rp and not rsp:
         return c
     out = dict(c)
-    out["secondary_skills"] = split_list(c.get("secondary_skills")) + split_list(rp.get("skills")) + split_list(rp.get("tools"))
+    out["secondary_skills"] = (split_list(c.get("secondary_skills")) + split_list(rp.get("skills"))
+                               + split_list(rp.get("tools")) + split_list(rsp.get("core_skills"))
+                               + split_list(rsp.get("secondary_skills")) + split_list(rsp.get("tools")))
     out["certifications"] = split_list(c.get("certifications")) + split_list(rp.get("certifications"))
-    out["industry_experience"] = list(dict.fromkeys((c.get("industry_experience") or []) + (rp.get("industry_experience") or [])))
-    if to_num(c.get("total_experience")) is None and to_num(rp.get("total_experience")) is not None:
-        out["total_experience"] = rp["total_experience"]
-    out["_resume_titles"] = [t for t in (rp.get("designations") or []) if t]
+    out["industry_experience"] = list(dict.fromkeys((c.get("industry_experience") or [])
+                                                    + (rp.get("industry_experience") or [])
+                                                    + (rsp.get("domains") or [])))
+    if to_num(c.get("total_experience")) is None and to_num(rp.get("total_experience") or rsp.get("total_experience")) is not None:
+        out["total_experience"] = rp.get("total_experience") if to_num(rp.get("total_experience")) is not None else rsp.get("total_experience")
+    out["_resume_titles"] = list(dict.fromkeys(
+        [t for t in (rsp.get("target_role_titles") or []) + (rp.get("designations") or []) if t]
+    ))
     return out
 
 
@@ -274,8 +287,10 @@ def score_match(c: dict, j: dict, related_industries: list, weights: Optional[di
         missing_data.append("Candidate designation / preferred titles")
     else:
         best, best_t = 0.0, None
+        cand_fams: set = set()
         for t in cand_titles:
             ct = title_tokens(t)
+            cand_fams |= families(ct)
             if t.strip().lower() == job_title.strip().lower():
                 r = 1.0
             else:
@@ -284,9 +299,21 @@ def score_match(c: dict, j: dict, related_industries: list, weights: Optional[di
                     r = max(r, 0.6)
             if r > best:
                 best, best_t = r, t
+        jfams = families(jt)
+        # Role-family mismatch guard:
+        # 1) QA/SDET candidates must not match pure dev/backend roles that lack any QA/test signal.
+        # 2) Any two known non-overlapping families (e.g. HR vs IT) are flagged as mismatch.
+        role_mismatch = False
+        if "qa" in cand_fams and "qa" not in jfams and jfams:
+            role_mismatch = True
+        elif cand_fams and jfams and not (cand_fams & jfams):
+            role_mismatch = True
+        if role_mismatch:
+            best = 0.0
+            flags.append("role_family_mismatch")
         s = round(WEIGHTS["designation"] * min(best, 1), 1)
         comps["designation"] = {"score": s, "assessed": True,
-                                "detail": f"Closest title: {best_t}" if best_t else "No related title"}
+                                "detail": "Different role family" if role_mismatch else (f"Closest title: {best_t}" if best_t else "No related title")}
         if best >= 0.6:
             reasons.append(f"Title “{best_t}” is related to {job_title}")
     # Experience
@@ -411,8 +438,12 @@ def score_match(c: dict, j: dict, related_industries: list, weights: Optional[di
             comps[k]["score"] = round(comps[k]["score"] / WEIGHTS[k] * w.get(k, 0), 1) if WEIGHTS[k] else 0
         comps[k]["max"] = w.get(k, 0)
     total = round(sum(v["score"] for v in comps.values()))
+    assessed_score = round(sum(v["score"] for v in comps.values() if v.get("assessed")))
+    assessed_max = sum(v.get("max", 0) for v in comps.values() if v.get("assessed"))
+    normalized_score = round(assessed_score * 100 / assessed_max) if assessed_max > 0 else total
     return {
-        "match_score": total, "category": "Strong Match" if total >= 80 else "Potential Match" if total >= 65 else "Low Match",
+        "match_score": total, "normalized_score": normalized_score, "assessed_max": assessed_max,
+        "category": "Strong Match" if normalized_score >= 80 else "Potential Match" if normalized_score >= 65 else "Low Match",
         "components": comps, "explanation": reasons, "missing_mandatory_skills": miss_m, "missing_preferred_skills": miss_p,
         "mandatory_gap": bool(miss_m), "flags": flags, "provisional": bool(missing_data), "missing_data": missing_data,
         "matched_skills": list(dict.fromkeys(matched))[:15],
@@ -1661,6 +1692,9 @@ def build_router(db, get_current_user, require_admin, compute_membership, send_a
     async def score_job(user: dict, job: dict) -> int:
         return score_match(user, job, await related_pairs(), await weights())["match_score"]
 
+    async def score_detail(user: dict, job: dict) -> dict:
+        return score_match(user, job, await related_pairs(), await weights())
+
     return r, {"sweep_expired": sweep_expired, "on_tracker_status": on_tracker_status, "invalidate_jobs": invalidate_jobs,
                "job_changed": job_changed, "candidate_changed": candidate_changed, "relevant_count": relevant_count,
-               "score_job": score_job, "discovery_for": discovery_for}
+               "score_job": score_job, "score_detail": score_detail, "discovery_for": discovery_for}
