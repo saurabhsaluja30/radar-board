@@ -121,12 +121,56 @@ async def _gemini_json(api_key: str, primary_model: str, system: str, prompt: st
     return None
 
 
+async def _emergent_json(api_key: str, system: str, prompt: str, max_tokens: int, timeout: float) -> Optional[dict]:
+    """Call Emergent's managed LLM using the same `emergentintegrations.llm.chat.LlmChat` client as career.py."""
+    import uuid
+
+    try:
+        from emergentintegrations.llm.chat import LlmChat, StreamDone, TextDelta, UserMessage
+    except ImportError as e:
+        logger.warning(f"resume_ai emergentintegrations unavailable: {e}")
+        return None
+    try:
+        model_spec = ("anthropic", os.environ.get("RESUME_LLM_MODEL") or "claude-sonnet-4-6")
+        if "/" in model_spec[1]:
+            prov, name = model_spec[1].split("/", 1)
+            model_spec = (prov, name)
+        chat = (
+            LlmChat(
+                api_key=api_key,
+                session_id=f"resume_ai_{uuid.uuid4().hex}",
+                system_message=system + "\nRespond with ONLY a valid JSON object. No markdown fences.",
+            )
+            .with_model(*model_spec)
+            .with_params(max_tokens=max_tokens)
+        )
+
+        async def _run() -> str:
+            text = ""
+            async for ev in chat.stream_message(UserMessage(text=prompt)):
+                if isinstance(ev, TextDelta):
+                    text += ev.content or ""
+                elif isinstance(ev, StreamDone):
+                    if ev.content:
+                        text = ev.content
+                    break
+            return text
+
+        raw = await asyncio.wait_for(_run(), timeout=timeout)
+        return _strip_json(raw)
+    except Exception as e:  # noqa: BLE001 - graceful fallback to regex / deterministic ranking
+        logger.warning(f"resume_ai emergent call failed: {type(e).__name__}: {str(e)[:160]}")
+        return None
+
+
 async def llm_json(system: str, prompt: str, max_tokens: int = 1500, timeout: float = 25.0) -> Optional[dict]:
     """Call the first configured LLM and return parsed JSON dict, or None on any failure."""
     prov = active_provider()
     if not prov:
         return None
     label, model, key = prov
+    if label == "emergent":
+        return await _emergent_json(key, system, prompt, max_tokens, timeout)
     if label == "gemini":
         return await _gemini_json(key, model, system, prompt, max_tokens, timeout)
     try:
@@ -138,10 +182,8 @@ async def llm_json(system: str, prompt: str, max_tokens: int = 1500, timeout: fl
             "max_tokens": max_tokens,
             "temperature": 0.0,
             "timeout": timeout,
+            "api_key": key,
         }
-        kwargs["api_key"] = key
-        if label == "emergent" and os.environ.get("EMERGENT_LLM_BASE_URL"):
-            kwargs["api_base"] = os.environ["EMERGENT_LLM_BASE_URL"]
         resp = await asyncio.wait_for(litellm.acompletion(**kwargs), timeout=timeout + 2)
         content = resp.choices[0].message.content if resp and resp.choices else ""
         return _strip_json(content)

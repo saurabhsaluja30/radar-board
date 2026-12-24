@@ -356,6 +356,49 @@ def test_naukri_blackfalcon_normalise_and_input():
     assert rn["application_link"].startswith("https://www.naukri.com/job-listings-sdet-python-epam-")
 
 
+def test_emergent_llm_chat_path():
+    import types
+
+    class _StreamDone:
+        def __init__(self, content):
+            self.content = content
+
+    class _TextDelta:
+        def __init__(self, content):
+            self.content = content
+
+    class _UserMessage:
+        def __init__(self, text):
+            self.text = text
+
+    class _FakeChat:
+        def __init__(self, api_key, session_id, system_message):
+            self.api_key = api_key
+            self.model = None
+
+        def with_model(self, prov, name):
+            self.model = (prov, name)
+            return self
+
+        def with_params(self, **kw):
+            return self
+
+        async def stream_message(self, msg):
+            assert self.api_key == "em-test-key"
+            assert self.model == ("anthropic", "claude-sonnet-4-6")
+            yield _TextDelta('{"ranked": [{"job_id": "j1", "fit": "strong", ')
+            yield _StreamDone('{"ranked": [{"job_id": "j1", "fit": "strong", "match_reason": "Great fit"}]}')
+
+    fake_mod = types.SimpleNamespace(LlmChat=_FakeChat, StreamDone=_StreamDone, TextDelta=_TextDelta, UserMessage=_UserMessage)
+    with patch.dict(os.environ, {"EMERGENT_LLM_KEY": "em-test-key", "GEMINI_API_KEY": ""}, clear=False), \
+         patch.dict(sys.modules, {"emergentintegrations": types.SimpleNamespace(), "emergentintegrations.llm": types.SimpleNamespace(),
+                                  "emergentintegrations.llm.chat": fake_mod}):
+        assert resume_ai.provider_name() == "emergent"
+        res = asyncio.run(resume_ai.llm_json("sys", "prompt"))
+    assert res == {"ranked": [{"job_id": "j1", "fit": "strong", "match_reason": "Great fit"}]}
+
+
+
 def test_default_expiry_date_and_verify_marks_closed():
     from datetime import date as _date
 
